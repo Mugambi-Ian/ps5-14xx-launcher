@@ -1,4 +1,4 @@
-"""Clean, thread-safe, Claude Code-style terminal UI (stdlib-only, TTY & Windows aware)."""
+"""Clean, thread-safe, width-aware Claude Code-style terminal UI (stdlib-only)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,10 @@ import os
 import re
 import shutil
 import sys
+import textwrap
 import threading
 import time
-from typing import Iterable
+from typing import Callable, Iterable
 
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -26,7 +27,6 @@ def _enable_windows_vt() -> bool:
         mode = ctypes.c_uint32()
         if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
             return False
-        # ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
         return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
     except Exception:
         return False
@@ -45,26 +45,31 @@ def sanitize(text: str) -> str:
     return cleaned
 
 
+def visible_len(text: str) -> int:
+    """Length of text excluding ANSI escape codes."""
+    return len(_ANSI_RE.sub("", text))
+
+
 def truncate(text: str, max_len: int) -> str:
-    if max_len <= 3 or len(text) <= max_len:
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
         return text
+    if max_len <= 2:
+        return text[:max_len]
     return text[: max_len - 1] + ("…" if _supports_unicode() else ".")
 
 
 class Console:
-    """Thread-safe terminal renderer with subtle color, tree connectors, and live spinners."""
+    """Thread-safe terminal renderer with strict width bounds, hanging indents, and live spinners."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self.is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
         self.is_dumb = os.environ.get("TERM", "").lower() == "dumb"
-        self.use_color = (
-            self.is_tty
-            and not self.is_dumb
-            and not os.environ.get("NO_COLOR")
-            and _enable_windows_vt()
-        )
-        self.can_animate = self.is_tty and not self.is_dumb and _enable_windows_vt()
+        vt_ok = _enable_windows_vt()
+        self.use_color = self.is_tty and not self.is_dumb and not os.environ.get("NO_COLOR") and vt_ok
+        self.can_animate = self.is_tty and not self.is_dumb and vt_ok
         self.unicode = _supports_unicode()
         self._active_spinner: _Spinner | None = None
 
@@ -87,14 +92,20 @@ class Console:
             self.g_rule = "-"
             self.g_frames = ("-", "\\", "|", "/")
 
-    def width(self) -> int:
+    def term_columns(self) -> int:
+        """Actual terminal column width (never inflated above real pane width)."""
         try:
-            return max(60, min(110, shutil.get_terminal_size((88, 24)).columns))
+            cols = shutil.get_terminal_size((80, 24)).columns
+            return max(20, cols)
         except Exception:
-            return 88
+            return 80
+
+    def width(self) -> int:
+        """Safe usable line width: leaves 1 column margin so terminals never auto-wrap."""
+        return max(20, min(100, self.term_columns() - 1))
 
     def _style(self, text: str, code: str) -> str:
-        if not self.use_color:
+        if not self.use_color or not text:
             return text
         return f"\033[{code}m{text}\033[0m"
 
@@ -118,77 +129,141 @@ class Console:
 
     def _clear_spinner_line_locked(self) -> None:
         if self._active_spinner is not None and self.can_animate:
-            sys.stdout.write("\r\033[2K")
+            sys.stdout.write("\r\033[K")
             sys.stdout.flush()
 
     def _write_line(self, line: str, err: bool = False) -> None:
         stream = sys.stderr if err else sys.stdout
         with self._lock:
             self._clear_spinner_line_locked()
-            stream.write(line + "\n")
+            if err:
+                sys.stdout.flush()
+            # Emit leading \r on TTYs as a safety net against any subprocess toggling -onlcr.
+            prefix = "\r" if self.is_tty else ""
+            stream.write(prefix + line + "\n")
             stream.flush()
+
+    def _emit_wrapped(
+        self,
+        first_prefix_plain: str,
+        first_prefix_styled: str,
+        cont_prefix: str,
+        text: str,
+        style_fn: Callable[[str], str] | None = None,
+        err: bool = False,
+    ) -> None:
+        cleaned = sanitize(text)
+        avail = max(12, self.width() - len(first_prefix_plain))
+        paragraphs = [p.strip() for p in cleaned.splitlines() if p.strip()]
+        if not paragraphs:
+            return
+
+        first_line_emitted = False
+        for para in paragraphs:
+            wrapped = textwrap.wrap(
+                para,
+                width=avail,
+                break_long_words=True,
+                break_on_hyphens=False,
+            ) or [para]
+            for seg in wrapped:
+                styled_seg = style_fn(seg) if style_fn else seg
+                if not first_line_emitted:
+                    self._write_line(first_prefix_styled + styled_seg, err=err)
+                    first_line_emitted = True
+                else:
+                    self._write_line(cont_prefix + styled_seg, err=err)
 
     def blank(self) -> None:
         self._write_line("")
 
     def header(self, title: str, subtitle: str = "") -> None:
         w = self.width()
-        head = f"{self.cyan(self.g_dot)} {self.bold(sanitize(title))}"
-        if subtitle:
-            head += f"  {self.dim(sanitize(subtitle))}"
-        rule = self.dim(self.g_rule * min(w, 64))
+        clean_title = sanitize(title)
+        clean_sub = sanitize(subtitle)
+        head_plain = f"{self.g_dot} {clean_title}"
+        head = f"{self.cyan(self.g_dot)} {self.bold(clean_title)}"
         self._write_line("")
-        self._write_line(head)
-        self._write_line(rule)
+        if clean_sub and len(head_plain) + 2 + len(clean_sub) <= w:
+            self._write_line(f"{head}  {self.dim(clean_sub)}")
+        else:
+            self._write_line(head)
+            if clean_sub:
+                self._emit_wrapped("  ", "  ", "  ", clean_sub, style_fn=self.dim)
+        self._write_line(self.dim(self.g_rule * min(w, 60)))
 
     def section(self, title: str) -> None:
         self._write_line("")
-        self._write_line(f"{self.cyan(self.g_dot)} {self.bold(sanitize(title))}")
+        self._emit_wrapped(
+            f"{self.g_dot} ",
+            f"{self.cyan(self.g_dot)} ",
+            "  ",
+            title,
+            style_fn=self.bold,
+        )
 
     def kv_block(self, rows: Iterable[tuple[str, str, str]]) -> None:
         items = [(sanitize(k), sanitize(v), sanitize(note)) for k, v, note in rows]
         if not items:
             return
+        w = self.width()
         pad = max(len(k) for k, _, _ in items)
-        max_w = self.width()
+        indent_len = 2 + pad + 2
+        cont_indent = " " * indent_len
+
         for k, v, note in items:
-            prefix = f"  {self.dim(k.ljust(pad))}  "
-            val_text = v
-            if note:
-                avail = max(20, max_w - pad - 6 - len(v))
-                val_text = f"{v}  {self.dim(truncate(note, avail))}"
-            self._write_line(prefix + val_text)
+            lead_plain = f"  {k.ljust(pad)}  "
+            lead_styled = f"  {self.dim(k.ljust(pad))}  "
+            # Fit key + value + note on one line if it stays strictly inside terminal width.
+            if note and (indent_len + len(v) + 2 + len(note) <= w):
+                self._write_line(f"{lead_styled}{v}  {self.dim(note)}")
+            elif not note and (indent_len + len(v) <= w):
+                self._write_line(f"{lead_styled}{v}")
+            else:
+                # Wrap value cleanly under the value column, then place note aligned underneath.
+                if indent_len + len(v) <= w:
+                    self._write_line(f"{lead_styled}{v}")
+                else:
+                    self._emit_wrapped(lead_plain, lead_styled, cont_indent, v)
+                if note:
+                    self._emit_wrapped(cont_indent, cont_indent, cont_indent, note, style_fn=self.dim)
 
     def sub(self, text: str, err: bool = False) -> None:
-        cleaned = sanitize(text)
-        for idx, line in enumerate(cleaned.splitlines() or [""]):
-            if not line.strip():
-                continue
-            lead = f"  {self.dim(self.g_branch)}  " if idx == 0 else "     "
-            self._write_line(lead + self.dim(truncate(line.strip(), self.width() - 6)), err=err)
+        lead_plain = f"  {self.g_branch}  "
+        lead_styled = f"  {self.dim(self.g_branch)}  "
+        cont = " " * len(lead_plain)
+        self._emit_wrapped(lead_plain, lead_styled, cont, text, style_fn=self.dim, err=err)
+
+    def log_line(self, timestamp: str, message: str) -> None:
+        """Compact aligned log entry with hanging indent (e.g. for live host.js traffic)."""
+        ts = sanitize(timestamp)
+        lead_plain = f"  {ts}  " if ts else "  "
+        lead_styled = f"  {self.dim(ts)}  " if ts else "  "
+        cont = " " * len(lead_plain)
+        self._emit_wrapped(lead_plain, lead_styled, cont, message, style_fn=self.dim)
 
     def ok(self, message: str, detail: str = "") -> None:
-        self._write_line(f"{self.green(self.g_ok)} {sanitize(message)}")
+        self._emit_wrapped(f"{self.g_ok} ", f"{self.green(self.g_ok)} ", "  ", message)
         if detail:
             self.sub(detail)
 
     def info(self, message: str, detail: str = "") -> None:
-        self._write_line(f"{self.cyan(self.g_dot)} {sanitize(message)}")
+        self._emit_wrapped(f"{self.g_dot} ", f"{self.cyan(self.g_dot)} ", "  ", message)
         if detail:
             self.sub(detail)
 
     def skip(self, message: str, detail: str = "") -> None:
-        self._write_line(f"{self.dim(self.g_skip)} {self.dim(sanitize(message))}")
+        self._emit_wrapped(f"{self.g_skip} ", f"{self.dim(self.g_skip)} ", "  ", message, style_fn=self.dim)
         if detail:
             self.sub(detail)
 
     def warn(self, message: str, detail: str = "") -> None:
-        self._write_line(f"{self.yellow(self.g_warn)} {self.yellow(sanitize(message))}", err=True)
+        self._emit_wrapped(f"{self.g_warn} ", f"{self.yellow(self.g_warn)} ", "  ", message, style_fn=self.yellow, err=True)
         if detail:
             self.sub(detail, err=True)
 
     def err(self, message: str, detail: str = "") -> None:
-        self._write_line(f"{self.red(self.g_err)} {self.red(sanitize(message))}", err=True)
+        self._emit_wrapped(f"{self.g_err} ", f"{self.red(self.g_err)} ", "  ", message, style_fn=self.red, err=True)
         if detail:
             self.sub(detail, err=True)
 
@@ -199,23 +274,30 @@ class Console:
             for i, cell in enumerate(row):
                 if i < len(widths):
                     widths[i] = max(widths[i], len(cell))
-        # Clamp last column so rows don't wrap awkwardly
-        max_w = self.width()
-        if len(widths) > 1:
-            fixed = sum(widths[:-1]) + 2 * (len(widths) - 1) + 2
-            widths[-1] = min(widths[-1], max(18, max_w - fixed))
 
-        hdr_line = "  " + "  ".join(h.ljust(widths[i]) for i, h in enumerate(headers))
+        w = self.width()
+        gaps = 2 * (len(widths) - 1) + 2
+        if sum(widths) + gaps > w and len(widths) > 1:
+            # Shrink columns from right to left so total width NEVER exceeds terminal width.
+            overflow = (sum(widths) + gaps) - w
+            for idx in range(len(widths) - 1, -1, -1):
+                if overflow <= 0:
+                    break
+                min_col = max(len(headers[idx]), 8)
+                can_cut = max(0, widths[idx] - min_col)
+                cut = min(can_cut, overflow)
+                widths[idx] -= cut
+                overflow -= cut
+
+        hdr_line = "  " + "  ".join(truncate(h, widths[i]).ljust(widths[i]) for i, h in enumerate(headers))
         sep_line = "  " + "  ".join(self.g_rule * widths[i] for i in range(len(headers)))
-        self._write_line(self.dim(hdr_line))
-        self._write_line(self.dim(sep_line))
+        self._write_line(self.dim(hdr_line.rstrip()))
+        self._write_line(self.dim(sep_line.rstrip()))
         for row in clean_rows:
             parts = []
             for i, cell in enumerate(row):
-                if i == len(widths) - 1:
-                    parts.append(truncate(cell, widths[i]))
-                else:
-                    parts.append(cell.ljust(widths[i]))
+                fitted = truncate(cell, widths[i])
+                parts.append(fitted if i == len(row) - 1 else fitted.ljust(widths[i]))
             self._write_line("  " + "  ".join(parts))
 
     def prompt(self, question: str) -> str:
@@ -228,7 +310,7 @@ class Console:
 
 
 class _Spinner:
-    """In-place animated status line on TTY; single clean line when piped."""
+    """Single-line animated status on TTY that strictly never exceeds terminal width."""
 
     def __init__(self, console: Console, label: str) -> None:
         self.ui = console
@@ -236,6 +318,7 @@ class _Spinner:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._start = 0.0
+        self._animated = False
 
     def update(self, label: str) -> None:
         with self.ui._lock:
@@ -246,17 +329,22 @@ class _Spinner:
         while not self._stop.is_set():
             elapsed = int(time.monotonic() - self._start)
             with self.ui._lock:
-                frame = self.ui.cyan(self.ui.g_frames[idx % len(self.ui.g_frames)])
-                suffix = self.ui.dim(f" ({elapsed}s)") if elapsed >= 1 else ""
-                text = truncate(self._label, max(24, self.ui.width() - 10))
-                sys.stdout.write(f"\r\033[2K{frame} {text}{suffix}")
+                frame_raw = self.ui.g_frames[idx % len(self.ui.g_frames)]
+                suffix_raw = f" ({elapsed}s)" if elapsed >= 1 else ""
+                # Reserve 1 safety column so the spinner can NEVER trigger terminal line wrap.
+                max_cols = self.ui.term_columns() - 1
+                budget = max_cols - len(frame_raw) - 1 - len(suffix_raw)
+                text = truncate(self._label, max(1, budget))
+                line = f"{self.ui.cyan(frame_raw)} {text}{self.ui.dim(suffix_raw)}"
+                sys.stdout.write(f"\r\033[K{line}")
                 sys.stdout.flush()
             idx += 1
             self._stop.wait(0.1)
 
     def __enter__(self) -> "_Spinner":
         self._start = time.monotonic()
-        if self.ui.can_animate:
+        if self.ui.can_animate and self.ui.term_columns() >= 30:
+            self._animated = True
             with self.ui._lock:
                 self.ui._active_spinner = self
             self._thread = threading.Thread(target=self._run, daemon=True)
@@ -270,8 +358,8 @@ class _Spinner:
         if self._thread is not None:
             self._thread.join(timeout=1.0)
         with self.ui._lock:
-            if self.ui.can_animate:
-                sys.stdout.write("\r\033[2K")
+            if self._animated:
+                sys.stdout.write("\r\033[K")
                 sys.stdout.flush()
             if self.ui._active_spinner is self:
                 self.ui._active_spinner = None

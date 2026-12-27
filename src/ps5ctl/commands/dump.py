@@ -8,6 +8,7 @@ from pathlib import Path
 from ..paths import load_catalog
 from ..services import ShadowMountClient
 from ..transfer import (
+    TransferMeter,
     count_local_payload,
     format_bytes,
     is_ps5_title_dir,
@@ -58,21 +59,28 @@ def run_dump(args: argparse.Namespace) -> int:
         return 0
 
     ui.blank()
+    meter = TransferMeter(total_bytes=total_bytes, total_files=file_count)
     if source.is_file():
         if args.via == "ps5upload":
             raise ValueError("Single-file transfer uses FTP (:2121); use --via auto or --via ftp (or `ps5ctl install` for .pkg/.elf).")
         with ui.spinner(f"Uploading {source.name} -> {remote_dest}...") as sp:
-            def _file_prog(sent: int, total: int) -> None:
-                pct = int((sent * 100) / total) if total else 100
-                sp.update(f"Uploading {source.name} ({pct}% · {format_bytes(sent)}/{format_bytes(total)})...")
+            def _file_prog(sent: int, _total: int) -> None:
+                rate, eta = meter.update(sent, 0)
+                if meter.should_emit():
+                    sp.update(meter.format_status(source.name, rate, eta, show_files=False))
 
             upload_file_ftp(ps5_ip, args.ftp_port, source, remote_dest, on_progress=_file_prog)
-        ui.ok(f"Uploaded {source.name} ({format_bytes(total_bytes)})", f"{ps5_ip}:{remote_dest} via FTP :{args.ftp_port}")
+        meter.update(total_bytes, 1)
+        ui.ok(
+            f"Uploaded {source.name} ({format_bytes(total_bytes)} in {meter.format_summary()})",
+            f"{ps5_ip}:{remote_dest} via FTP :{args.ftp_port}",
+        )
     else:
         with ui.spinner(f"Uploading {source.name} ({file_count:,} files) -> {remote_dest}...") as sp:
-            def _dir_prog(done_f: int, tot_f: int, done_b: int, tot_b: int) -> None:
-                pct = int((done_b * 100) / tot_b) if tot_b else 100
-                sp.update(f"Uploading {done_f:,}/{tot_f:,} files ({pct}% · {format_bytes(done_b)}/{format_bytes(tot_b)})...")
+            def _dir_prog(done_f: int, _tot_f: int, done_b: int, _tot_b: int) -> None:
+                rate, eta = meter.update(done_b, done_f)
+                if meter.should_emit():
+                    sp.update(meter.format_status(source.name, rate, eta, show_files=True))
 
             transport, note = upload_directory(
                 source,
@@ -83,10 +91,11 @@ def run_dump(args: argparse.Namespace) -> int:
                 via=args.via,
                 on_progress=_dir_prog,
             )
+        meter.update(total_bytes, file_count)
         if note:
             ui.sub(note)
         ui.ok(
-            f"Uploaded {file_count:,} file(s) ({format_bytes(total_bytes)})",
+            f"Uploaded {file_count:,} file(s) ({format_bytes(total_bytes)} in {meter.format_summary()})",
             f"{ps5_ip}:{remote_dest} via {transport}",
         )
 

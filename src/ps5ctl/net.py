@@ -285,7 +285,7 @@ def rank_host_ips(route: DefaultRoute, last_host_ip: str = "") -> list[HostInter
             score += 5
             reasons.append("last session")
         c.score = score
-        c.reason = ", ".join(reasons) if reasons else "active IPv4"
+        c.reason = ", ".join(reasons[:2]) if reasons else "active IPv4"
 
     candidates.sort(key=lambda x: (-x.score, x.iface, x.ip))
     return candidates
@@ -617,7 +617,7 @@ def discover_ps5_candidates(
                     score=score,
                     elf_port=rec_port,
                     elf_port_reason=port_reason,
-                    reason=", ".join(reasons),
+                    reason=", ".join(reasons[:3]),
                     mac=r["mac"],
                     open_ports=set(r["ports"]),
                 )

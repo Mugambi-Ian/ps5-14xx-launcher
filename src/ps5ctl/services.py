@@ -175,7 +175,10 @@ class HostSupervisor:
             subprocess.run(["doas", "true"], check=True)
 
         cmd: list[str] = []
-        if self.priv_cmd:
+        if self.priv_cmd == "sudo":
+            # -n prevents sudo from touching the controlling TTY after foreground `sudo -v`
+            cmd.extend(["sudo", "-n"])
+        elif self.priv_cmd:
             cmd.append(self.priv_cmd)
         cmd.extend(
             [
@@ -199,7 +202,16 @@ class HostSupervisor:
         )
 
         self._log_fh = self.log_file.open("w", encoding="utf-8")
-        self.proc = subprocess.Popen(cmd, stdout=self._log_fh, stderr=subprocess.STDOUT)
+        # Detach background host from the user's controlling TTY so sudo's `use_pty`
+        # never puts the terminal into raw/-onlcr mode (which causes staircase output).
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": self._log_fh,
+            "stderr": subprocess.STDOUT,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        self.proc = subprocess.Popen(cmd, **popen_kwargs)
 
         https_marker = f"https {self.ip}:{self.https_port}"
         dns_marker = f"dns {self.ip}:{self.dns_port}"
@@ -322,7 +334,13 @@ class PS5UploadClient:
             raise RuntimeError(str(res["error"]))
         return res
 
-    def upload_dir(self, ps5_addr: str, src_dir: Path, dest_root: str) -> dict[str, Any]:
+    def upload_dir(
+        self,
+        ps5_addr: str,
+        src_dir: Path,
+        dest_root: str,
+        on_progress=None,
+    ) -> dict[str, Any]:
         res = _http_json(
             "POST",
             f"{self.base}/api/transfer/dir",
@@ -337,12 +355,19 @@ class PS5UploadClient:
         while True:
             job = _http_json("GET", f"{self.base}/api/jobs/{quote(str(job_id), safe='')}", timeout=30.0)
             job_data = job.get("job", job)
+            if on_progress is not None:
+                done_b = int(job_data.get("bytes_sent", job_data.get("sent_bytes", 0)) or 0)
+                tot_b = int(job_data.get("bytes_total", job_data.get("total_bytes", 0)) or 0)
+                done_f = int(job_data.get("files_done", job_data.get("files_sent", 0)) or 0)
+                tot_f = int(job_data.get("files_total", job_data.get("total_files", 0)) or 0)
+                if done_b > 0 or done_f > 0:
+                    on_progress(done_f, tot_f, done_b, tot_b)
             status = str(job_data.get("status", job.get("status", ""))).lower()
             if status in {"done", "failed", "cancelled", "interrupted"}:
                 if status != "done":
                     raise RuntimeError(f"Upload job {job_id} ended with status {status}: {json.dumps(job)}")
                 return job
-            time.sleep(2.0)
+            time.sleep(1.0)
 
     def launch_if_installed(self) -> bool:
         """Best-effort optional launch of PS5Upload companion app across macOS, Linux, Windows."""

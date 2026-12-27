@@ -25,8 +25,8 @@ from ps5ctl.net import (
 )
 from ps5ctl.paths import HOST_CERT, HOST_JS, HOST_ROOT, load_catalog
 from ps5ctl.services import HostSupervisor, detect_privilege_cmd, find_node
-from ps5ctl.transfer import format_bytes, normalize_ps5_path
-from ps5ctl.ui import sanitize, truncate
+from ps5ctl.transfer import TransferMeter, format_bytes, format_duration, normalize_ps5_path
+from ps5ctl.ui import Console, sanitize, truncate, visible_len
 
 
 class TestCatalogAndPaths(unittest.TestCase):
@@ -170,6 +170,29 @@ class TestTerminalUI(unittest.TestCase):
         out = truncate("a" * 50, 10)
         self.assertLessEqual(len(out), 10)
 
+    def test_console_never_exceeds_narrow_terminal_width(self) -> None:
+        import io
+        from unittest.mock import patch
+
+        for cols in (44, 60, 80):
+            buf = io.StringIO()
+            c = Console()
+            c.use_color = False
+            c.can_animate = False
+            with patch("sys.stdout", buf), patch("shutil.get_terminal_size", return_value=type("S", (), {"columns": cols, "lines": 24})()):
+                c.header("ps5ctl host", "macos · Node v24.22.2")
+                c.kv_block(
+                    [
+                        ("Host IP", "192.168.8.35 (en0)", "default-route interface (en0), matches gateway 192.168.8.1"),
+                        ("PS5 Target", "192.168.8.36:9021", "Sony MAC d4:f7:d5:25:75:fc · elfldr default"),
+                    ]
+                )
+                c.ok("Sent Kstuff 14.xx", "Set PS5 Primary DNS to 192.168.8.35 (Secondary 0.0.0.0) and open Settings -> User's Guide")
+                c.log_line("07:12:04", "GET /document/en/ps5/src/firmware/calibration/14.10.js 200 src/firmware/calibration/14.10.js")
+                c.table(["NAME", "REPO", "STATUS"], [["shadowmount", "drakmor/ShadowMountPlus", "valid · ae28a25402ff…"]])
+            for line in buf.getvalue().splitlines():
+                self.assertLessEqual(visible_len(line), cols - 1, f"Overflow at {cols} cols: {line!r}")
+
 
 class TestDumpAndInstall(unittest.TestCase):
     def test_ps5_path_normalization_and_validation(self) -> None:
@@ -197,6 +220,22 @@ class TestDumpAndInstall(unittest.TestCase):
     def test_format_bytes(self) -> None:
         self.assertEqual(format_bytes(512), "512 B")
         self.assertEqual(format_bytes(2048), "2.0 KB")
+
+    def test_transfer_meter_speed_and_eta(self) -> None:
+        self.assertEqual(format_duration(45), "45s")
+        self.assertEqual(format_duration(135), "2m 15s")
+        self.assertEqual(format_duration(3900), "1h 05m")
+
+        m = TransferMeter(total_bytes=10 * 1024 * 1024, total_files=10)
+        t0 = m.start_time
+        rate, eta = m.update(5 * 1024 * 1024, 5, now=t0 + 2.0)
+        self.assertAlmostEqual(rate, 2.5 * 1024 * 1024, delta=1024)
+        self.assertIsNotNone(eta)
+        self.assertAlmostEqual(eta, 2.0, delta=0.1)
+        status = m.format_status("PPSA99764", rate, eta, show_files=True)
+        self.assertIn("50%", status)
+        self.assertIn("MB/s", status)
+        self.assertIn("ETA 2s", status)
 
 
 if __name__ == "__main__":

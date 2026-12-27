@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 import ftplib
 import json
 import os
 from pathlib import Path
 import shutil
+import time
 from typing import Any, Callable
 from zipfile import ZipFile
 
@@ -143,6 +145,80 @@ def format_bytes(size: int) -> str:
     return f"{size} B"
 
 
+def format_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    if secs < 60:
+        return f"{secs}s"
+    mins, rem = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m {rem:02d}s"
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}h {mins:02d}m"
+
+
+def format_rate(bytes_per_sec: float) -> str:
+    return f"{format_bytes(int(max(0.0, bytes_per_sec)))}/s"
+
+
+class TransferMeter:
+    """Smoothed transfer throughput (sliding window) and ETA tracker."""
+
+    def __init__(self, total_bytes: int, total_files: int = 1, window_secs: float = 3.0) -> None:
+        self.total_bytes = max(0, total_bytes)
+        self.total_files = max(1, total_files)
+        self.window_secs = window_secs
+        now = time.monotonic()
+        self.start_time = now
+        self.last_emit = 0.0
+        self._samples: deque[tuple[float, int]] = deque([(now, 0)])
+        self.done_bytes = 0
+        self.done_files = 0
+
+    def update(self, done_bytes: int, done_files: int = 0, now: float | None = None) -> tuple[float, float | None]:
+        ts = time.monotonic() if now is None else now
+        self.done_bytes = max(0, done_bytes)
+        self.done_files = max(0, done_files)
+        self._samples.append((ts, self.done_bytes))
+        cutoff = ts - self.window_secs
+        while len(self._samples) > 2 and self._samples[0][0] < cutoff:
+            self._samples.popleft()
+
+        oldest_t, oldest_b = self._samples[0]
+        dt = ts - oldest_t
+        rate = (self.done_bytes - oldest_b) / dt if dt > 0.05 else 0.0
+        if rate <= 0 and (ts - self.start_time) > 0.05 and self.done_bytes > 0:
+            rate = self.done_bytes / (ts - self.start_time)
+
+        remaining = max(0, self.total_bytes - self.done_bytes)
+        eta = (remaining / rate) if (rate > 0 and self.total_bytes > 0) else None
+        return rate, eta
+
+    def should_emit(self, interval: float = 0.12) -> bool:
+        now = time.monotonic()
+        if now - self.last_emit >= interval or (self.total_bytes > 0 and self.done_bytes >= self.total_bytes):
+            self.last_emit = now
+            return True
+        return False
+
+    def format_status(self, label: str, rate: float, eta: float | None, show_files: bool = False) -> str:
+        pct = int((self.done_bytes * 100) / self.total_bytes) if self.total_bytes > 0 else 100
+        parts = [label]
+        if show_files and self.total_files > 1:
+            parts.append(f"{self.done_files:,}/{self.total_files:,}")
+        parts.append(f"{pct}%")
+        parts.append(f"{format_bytes(self.done_bytes)}/{format_bytes(self.total_bytes)}")
+        if rate > 0:
+            parts.append(format_rate(rate))
+        if eta is not None:
+            parts.append(f"ETA {format_duration(eta)}")
+        return " · ".join(parts)
+
+    def format_summary(self, now: float | None = None) -> str:
+        elapsed = max(0.01, (time.monotonic() if now is None else now) - self.start_time)
+        avg_rate = self.done_bytes / elapsed if self.done_bytes > 0 else (self.total_bytes / elapsed if self.total_bytes > 0 else 0.0)
+        return f"{format_duration(elapsed)} · avg {format_rate(avg_rate)}"
+
+
 def _ftp_ensure_dir(ftp: ftplib.FTP, remote_dir: str, created: set[str]) -> None:
     norm = normalize_ps5_path(remote_dir)
     if norm in created or norm == "/":
@@ -261,7 +337,7 @@ def upload_directory(
         client = PS5UploadClient(engine_url)
         if client.is_ready():
             try:
-                client.upload_dir(ps5_ip, local_dir, remote_norm)
+                client.upload_dir(ps5_ip, local_dir, remote_norm, on_progress=on_progress)
                 return "PS5Upload", None
             except Exception as exc:
                 if via == "ps5upload":

@@ -10,6 +10,7 @@ from ..elfldr import send_elf, verify_elf64_x86_64
 from ..paths import load_catalog
 from ..services import PS5UploadClient, ShadowMountClient
 from ..transfer import (
+    TransferMeter,
     count_local_payload,
     extract_title_folder,
     find_title_prefixes_in_zip,
@@ -123,14 +124,17 @@ def run_install(args: argparse.Namespace) -> int:
             raise RuntimeError(f"PS5Upload engine is not reachable at {args.engine_url}")
 
         remote_pkg = f"/data/nexHEN/pkgs/{target.name}"
+        meter = TransferMeter(total_bytes=total_bytes, total_files=1)
         with ui.spinner(f"Uploading {target.name} -> {remote_pkg}...") as sp:
-            def _prog(sent: int, total: int) -> None:
-                pct = int((sent * 100) / total) if total else 100
-                sp.update(f"Uploading {target.name} ({pct}% · {format_bytes(sent)}/{format_bytes(total)})...")
+            def _prog(sent: int, _total: int) -> None:
+                rate, eta = meter.update(sent, 0)
+                if meter.should_emit():
+                    sp.update(meter.format_status(target.name, rate, eta, show_files=False))
 
             upload_file_ftp(ps5_ip, args.ftp_port, target, remote_pkg, on_progress=_prog)
+        meter.update(total_bytes, 1)
         ui.ok(
-            f"Staged {target.name} on PS5",
+            f"Staged {target.name} ({format_bytes(total_bytes)} in {meter.format_summary()})",
             f"{remote_pkg} — install via nexHEN Toolbox -> Package Installer or ShadowMountPlus Packages",
         )
         return 0
@@ -143,17 +147,20 @@ def run_install(args: argparse.Namespace) -> int:
             ui.ok(f"Dry run: would upload {title_id} -> {ps5_ip}:{remote_dir} and scan")
             return 0
         ui.blank()
+        meter = TransferMeter(total_bytes=total_bytes, total_files=file_count)
         with ui.spinner(f"Uploading {title_id} ({file_count:,} files) -> {remote_dir}...") as sp:
-            def _dir_prog(done_f: int, tot_f: int, done_b: int, tot_b: int) -> None:
-                pct = int((done_b * 100) / tot_b) if tot_b else 100
-                sp.update(f"Uploading {title_id} ({done_f:,}/{tot_f:,} files · {pct}%)...")
+            def _dir_prog(done_f: int, _tot_f: int, done_b: int, _tot_b: int) -> None:
+                rate, eta = meter.update(done_b, done_f)
+                if meter.should_emit():
+                    sp.update(meter.format_status(title_id, rate, eta, show_files=True))
 
             transport, note = upload_directory(
                 target, remote_dir, ps5_ip, args.engine_url, ftp_port=args.ftp_port, via=args.via, on_progress=_dir_prog
             )
+        meter.update(total_bytes, file_count)
         if note:
             ui.sub(note)
-        ui.ok(f"Uploaded {title_id} ({format_bytes(total_bytes)})", f"{remote_dir} via {transport}")
+        ui.ok(f"Uploaded {title_id} ({format_bytes(total_bytes)} in {meter.format_summary()})", f"{remote_dir} via {transport}")
         if not args.no_scan:
             _trigger_scan(ps5_ip, args.shadowmount_port)
         return 0
@@ -177,17 +184,20 @@ def run_install(args: argparse.Namespace) -> int:
                 extracted = extract_title_folder(target, prefix, title_id)
             f_cnt, b_tot = count_local_payload(extracted)
             remote_dir = f"/data/homebrew/{title_id}"
+            meter = TransferMeter(total_bytes=b_tot, total_files=f_cnt)
             with ui.spinner(f"Uploading {title_id} ({f_cnt:,} files) -> {remote_dir}...") as sp:
-                def _zip_prog(done_f: int, tot_f: int, done_b: int, tot_b: int) -> None:
-                    pct = int((done_b * 100) / tot_b) if tot_b else 100
-                    sp.update(f"Uploading {title_id} ({done_f:,}/{tot_f:,} files · {pct}%)...")
+                def _zip_prog(done_f: int, _tot_f: int, done_b: int, _tot_b: int) -> None:
+                    rate, eta = meter.update(done_b, done_f)
+                    if meter.should_emit():
+                        sp.update(meter.format_status(title_id, rate, eta, show_files=True))
 
                 transport, note = upload_directory(
                     extracted, remote_dir, ps5_ip, args.engine_url, ftp_port=args.ftp_port, via=args.via, on_progress=_zip_prog
                 )
+            meter.update(b_tot, f_cnt)
             if note:
                 ui.sub(note)
-            ui.ok(f"Uploaded {title_id} ({format_bytes(b_tot)})", f"{remote_dir} via {transport}")
+            ui.ok(f"Uploaded {title_id} ({format_bytes(b_tot)} in {meter.format_summary()})", f"{remote_dir} via {transport}")
 
         if not args.no_scan:
             _trigger_scan(ps5_ip, args.shadowmount_port)

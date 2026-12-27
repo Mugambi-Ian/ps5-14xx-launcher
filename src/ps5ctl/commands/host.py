@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -173,6 +174,9 @@ def _wait_for_elfldr(
     return ps5_addr, elf_port
 
 
+_HOST_LOG_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}T(\d{2}:\d{2}:\d{2})(?:\.\d+)?Z?)\]\s*(.*)$")
+
+
 def _stream_log_forever(supervisor: HostSupervisor) -> None:
     assert supervisor.log_file is not None
     with supervisor.log_file.open("r", encoding="utf-8", errors="replace") as f:
@@ -181,8 +185,13 @@ def _stream_log_forever(supervisor: HostSupervisor) -> None:
             line = f.readline()
             if line:
                 cleaned = sanitize(line).strip()
-                if cleaned:
-                    ui.sub(cleaned)
+                if not cleaned:
+                    continue
+                m = _HOST_LOG_RE.match(cleaned)
+                if m:
+                    ui.log_line(m.group(2), m.group(3))
+                else:
+                    ui.log_line("", cleaned)
             else:
                 time.sleep(0.25)
 
