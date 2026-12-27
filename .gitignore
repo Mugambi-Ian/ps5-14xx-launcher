@@ -1,0 +1,17 @@
+# IDE & OS metadata
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Runtime logs, partial downloads, Python caches
+*.log
+*.part
+*.part.*
+__pycache__/
+*.pyc
+*.pyo
+
+# Large downloaded homebrew/payload artifacts inside submodule
+ps5-14xx-host/downloads/

@@ -1,0 +1,406 @@
+"""External service clients and process supervisors (host.js, PS5Upload, ShadowMountPlus, nexHEN)."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import tempfile
+import time
+from typing import Any
+import urllib.error
+from urllib.parse import quote
+import urllib.request
+
+from .net import os_kind, tcp_probe
+from .paths import DOWNLOADS_DIR, HOST_CERT, HOST_JS, HOST_ROOT
+
+
+_SUPERVISOR_JS = r"""
+const fs = require("fs");
+const { spawn } = require("child_process");
+const [stopFile, stateFile, hostJs, ...hostArgs] = process.argv.slice(1);
+const child = spawn(process.execPath, [hostJs, ...hostArgs], { stdio: ["ignore", "inherit", "inherit"] });
+let stopping = false;
+function stopChild() {
+  if (stopping) return;
+  stopping = true;
+  try { child.kill("SIGTERM"); } catch (_) {}
+  setTimeout(() => { try { child.kill("SIGKILL"); } catch (_) {} }, 2000).unref();
+}
+const timer = setInterval(() => {
+  if (fs.existsSync(stopFile)) stopChild();
+}, 200);
+process.on("SIGTERM", stopChild);
+process.on("SIGINT", stopChild);
+child.on("exit", (code, sig) => {
+  clearInterval(timer);
+  try { fs.writeFileSync(stateFile, `exit:${code === null ? (sig || 1) : code}\n`); } catch (_) {}
+  process.exit(code === null ? 0 : code);
+});
+"""
+
+
+def find_node() -> tuple[str, str]:
+    """Locate Node.js >= 18.3 (supporting util.parseArgs required by host.js). Returns (path, version)."""
+    candidates: list[Path] = []
+    if os.environ.get("NODE_BIN"):
+        candidates.append(Path(os.environ["NODE_BIN"]))
+    which_node = shutil.which("node")
+    if which_node:
+        candidates.append(Path(which_node))
+    if os.environ.get("NVM_BIN"):
+        candidates.append(Path(os.environ["NVM_BIN"]) / "node")
+
+    nvm_dir = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        for p in sorted(nvm_dir.glob("*/bin/node"), reverse=True):
+            candidates.append(p)
+
+    candidates.extend(
+        [
+            Path.home() / ".volta" / "bin" / "node",
+            Path("/opt/homebrew/bin/node"),
+            Path("/usr/local/bin/node"),
+            Path("/usr/bin/node"),
+        ]
+    )
+    if os_kind() == "windows":
+        candidates.extend(
+            [
+                Path("C:/Program Files/nodejs/node.exe"),
+                Path("C:/Program Files (x86)/nodejs/node.exe"),
+            ]
+        )
+
+    for candidate in candidates:
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        try:
+            check = subprocess.run(
+                [str(candidate), "-e", "const u=require('util'); if(typeof u.parseArgs!=='function') process.exit(1); console.log(process.version);"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if check.returncode == 0:
+                return str(candidate), check.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+    raise RuntimeError("Node.js (>= 18.3 with util.parseArgs) was not found. Install Node.js or set NODE_BIN.")
+
+
+def detect_privilege_cmd(dns_port: int, https_port: int, node_bin: str) -> str:
+    """Return '', 'sudo', or 'doas' depending on OS, ports, and Linux capabilities."""
+    if dns_port >= 1024 and https_port >= 1024:
+        return ""
+    kind = os_kind()
+    if kind == "windows":
+        return ""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return ""
+    if kind == "linux" and shutil.which("getcap"):
+        try:
+            real_node = str(Path(node_bin).resolve())
+            proc = subprocess.run(["getcap", real_node], capture_output=True, text=True, timeout=3, check=False)
+            if "cap_net_bind_service" in proc.stdout:
+                return ""
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if shutil.which("sudo"):
+        return "sudo"
+    if shutil.which("doas"):
+        return "doas"
+    raise RuntimeError(
+        f"Binding privileged ports ({dns_port}/{https_port}) requires root, sudo, doas, "
+        "cap_net_bind_service (Linux), or ports >= 1024."
+    )
+
+
+class HostSupervisor:
+    """Runs ps5-14xx-host/tools/host.js with bind verification and orphan-free STOP_FILE shutdown."""
+
+    def __init__(
+        self,
+        node_bin: str,
+        ip: str,
+        upstream: str,
+        dns_port: int = 53,
+        https_port: int = 443,
+        priv_cmd: str = "",
+        host_js: Path = HOST_JS,
+        host_root: Path = HOST_ROOT,
+        host_cert: Path = HOST_CERT,
+    ) -> None:
+        self.node_bin = node_bin
+        self.ip = ip
+        self.upstream = upstream
+        self.dns_port = dns_port
+        self.https_port = https_port
+        self.priv_cmd = priv_cmd
+        self.host_js = host_js
+        self.host_root = host_root
+        self.host_cert = host_cert
+
+        self.run_dir: Path | None = None
+        self.log_file: Path | None = None
+        self.state_file: Path | None = None
+        self.stop_file: Path | None = None
+        self.proc: subprocess.Popen | None = None
+        self._log_fh = None
+
+    def start(self, startup_timeout: float = 10.0) -> None:
+        if not self.host_js.is_file():
+            raise FileNotFoundError(f"Host script not found: {self.host_js}")
+        if not self.host_cert.is_file():
+            raise FileNotFoundError(f"TLS certificate not found: {self.host_cert}")
+
+        self.run_dir = Path(tempfile.mkdtemp(prefix="ps5ctl-run-"))
+        self.log_file = Path(tempfile.gettempdir()) / f"ps5-14xx-host-{os.getpid()}.log"
+        self.state_file = self.run_dir / "state"
+        self.stop_file = self.run_dir / "stop"
+        self.log_file.write_text("", encoding="utf-8")
+        self.state_file.write_text("", encoding="utf-8")
+
+        if self.priv_cmd == "sudo":
+            subprocess.run(["sudo", "-v"], check=True)
+        elif self.priv_cmd == "doas":
+            subprocess.run(["doas", "true"], check=True)
+
+        cmd: list[str] = []
+        if self.priv_cmd:
+            cmd.append(self.priv_cmd)
+        cmd.extend(
+            [
+                self.node_bin,
+                "-e",
+                _SUPERVISOR_JS,
+                str(self.stop_file),
+                str(self.state_file),
+                str(self.host_js),
+                "--root",
+                str(self.host_root),
+                "--ip",
+                self.ip,
+                "--port",
+                str(self.https_port),
+                "--dns-port",
+                str(self.dns_port),
+                "--upstream",
+                self.upstream,
+            ]
+        )
+
+        self._log_fh = self.log_file.open("w", encoding="utf-8")
+        self.proc = subprocess.Popen(cmd, stdout=self._log_fh, stderr=subprocess.STDOUT)
+
+        https_marker = f"https {self.ip}:{self.https_port}"
+        dns_marker = f"dns {self.ip}:{self.dns_port}"
+        deadline = time.monotonic() + startup_timeout
+        while time.monotonic() < deadline:
+            if self.state_file.stat().st_size > 0 or self.proc.poll() is not None:
+                break
+            text = self.log_file.read_text(encoding="utf-8", errors="replace")
+            if https_marker in text and dns_marker in text:
+                return
+            time.sleep(0.2)
+
+        log_out = self.log_file.read_text(encoding="utf-8", errors="replace").strip()
+        self.stop()
+        raise RuntimeError(
+            f"PS5 exploit host failed to bind DNS {self.ip}:{self.dns_port} / HTTPS {self.ip}:{self.https_port}.\n{log_out}"
+        )
+
+    def is_alive(self) -> bool:
+        if self.proc is None:
+            return False
+        if self.state_file and self.state_file.is_file() and self.state_file.stat().st_size > 0:
+            return False
+        return self.proc.poll() is None
+
+    def read_log(self) -> str:
+        if self.log_file and self.log_file.is_file():
+            return self.log_file.read_text(encoding="utf-8", errors="replace")
+        return ""
+
+    def stop(self) -> None:
+        if self.stop_file and self.run_dir and self.run_dir.is_dir():
+            try:
+                self.stop_file.write_text("stop\n", encoding="utf-8")
+            except OSError:
+                pass
+        if self.proc is not None:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    break
+                if self.state_file and self.state_file.is_file() and self.state_file.stat().st_size > 0:
+                    break
+                time.sleep(0.1)
+            if self.proc.poll() is None and not self.priv_cmd:
+                try:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=2.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except OSError:
+                pass
+            self._log_fh = None
+        if self.run_dir and self.run_dir.is_dir():
+            shutil.rmtree(self.run_dir, ignore_errors=True)
+
+    def __enter__(self) -> "HostSupervisor":
+        self.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.stop()
+
+
+def _http_json(method: str, url: str, body: dict[str, Any] | None = None, timeout: float = 10.0) -> dict[str, Any]:
+    headers = {"Accept": "application/json"}
+    data: bytes | None = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+        return json.loads(raw) if raw else {}
+
+
+class ShadowMountClient:
+    def __init__(self, ps5_addr: str, port: int = 10101) -> None:
+        self.base = f"http://{ps5_addr}:{port}"
+
+    def version(self, timeout: float = 2.0) -> dict[str, Any]:
+        return _http_json("POST", f"{self.base}/api/v1/version", {}, timeout=timeout)
+
+    def is_ready(self, timeout: float = 2.0) -> bool:
+        try:
+            self.version(timeout=timeout)
+            return True
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
+            return False
+
+    def scan(self, reset_attempts: bool = False, timeout: float = 30.0) -> dict[str, Any]:
+        return _http_json("POST", f"{self.base}/api/v1/scan", {"reset_attempts": reset_attempts}, timeout=timeout)
+
+
+class PS5UploadClient:
+    def __init__(self, engine_url: str = "http://127.0.0.1:19113") -> None:
+        self.base = engine_url.rstrip("/")
+
+    def version(self, timeout: float = 2.0) -> dict[str, Any]:
+        return _http_json("GET", f"{self.base}/api/version", timeout=timeout)
+
+    def is_ready(self, timeout: float = 1.5) -> bool:
+        try:
+            self.version(timeout=timeout)
+            return True
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
+            return False
+
+    def install_pkg(self, ps5_addr: str, host_file: Path) -> dict[str, Any]:
+        res = _http_json(
+            "POST",
+            f"{self.base}/api/pkg/install",
+            {"ps5_addr": ps5_addr, "host_file": str(host_file)},
+            timeout=1800.0,
+        )
+        if res.get("error"):
+            raise RuntimeError(str(res["error"]))
+        return res
+
+    def upload_dir(self, ps5_addr: str, src_dir: Path, dest_root: str) -> dict[str, Any]:
+        res = _http_json(
+            "POST",
+            f"{self.base}/api/transfer/dir",
+            {"addr": ps5_addr, "src_dir": str(src_dir), "dest_root": dest_root, "resume": True},
+            timeout=1800.0,
+        )
+        job_id = res.get("job_id")
+        if not job_id:
+            if res.get("error"):
+                raise RuntimeError(str(res["error"]))
+            return res
+        while True:
+            job = _http_json("GET", f"{self.base}/api/jobs/{quote(str(job_id), safe='')}", timeout=30.0)
+            job_data = job.get("job", job)
+            status = str(job_data.get("status", job.get("status", ""))).lower()
+            if status in {"done", "failed", "cancelled", "interrupted"}:
+                if status != "done":
+                    raise RuntimeError(f"Upload job {job_id} ended with status {status}: {json.dumps(job)}")
+                return job
+            time.sleep(2.0)
+
+    def launch_if_installed(self) -> bool:
+        """Best-effort optional launch of PS5Upload companion app across macOS, Linux, Windows."""
+        if self.is_ready():
+            return True
+        kind = os_kind()
+        launched = False
+        if kind == "macos":
+            for app in (Path("/Applications/PS5Upload.app"), Path.home() / "Applications" / "PS5Upload.app"):
+                if app.is_dir():
+                    subprocess.Popen(["open", "-a", str(app)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    launched = True
+                    break
+            if not launched:
+                arch = "mac-arm64" if "arm" in platform.machine().lower() else "mac-x64"
+                dmgs = list((DOWNLOADS_DIR / "phantomptr__ps5upload").glob(f"*{arch}*.dmg"))
+                hint = f" (DMG available at {dmgs[0]})" if dmgs else ""
+                print(f"WARNING: PS5Upload.app not installed{hint}. Continuing without PS5Upload.")
+        elif kind == "linux":
+            candidates = [Path(shutil.which("ps5upload"))] if shutil.which("ps5upload") else []
+            candidates.extend((DOWNLOADS_DIR / "phantomptr__ps5upload").glob("*linux*.AppImage"))
+            candidates.extend((Path.home() / "Applications").glob("PS5Upload*.AppImage"))
+            for bin_path in candidates:
+                if bin_path.is_file() and os.access(bin_path, os.X_OK):
+                    subprocess.Popen([str(bin_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    launched = True
+                    break
+            if not launched:
+                print("WARNING: PS5Upload not found on Linux. Continuing without PS5Upload.")
+        elif kind == "windows":
+            candidates = [Path(shutil.which("PS5Upload.exe"))] if shutil.which("PS5Upload.exe") else []
+            local_app = os.environ.get("LOCALAPPDATA")
+            if local_app:
+                candidates.append(Path(local_app) / "Programs" / "PS5Upload" / "PS5Upload.exe")
+            candidates.append(Path("C:/Program Files/PS5Upload/PS5Upload.exe"))
+            for exe in candidates:
+                if exe.is_file():
+                    subprocess.Popen([str(exe)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    launched = True
+                    break
+            if not launched:
+                print("WARNING: PS5Upload.exe not found. Continuing without PS5Upload.")
+
+        if launched:
+            print(f"Waiting for PS5Upload engine ({self.base})...")
+            for _ in range(15):
+                if self.is_ready():
+                    print("PS5Upload engine is ready.")
+                    return True
+                time.sleep(1.0)
+            print("WARNING: PS5Upload opened, but its engine has not answered yet. Continuing.")
+        return False
+
+
+def probe_nexhen_service(host: str, ports: list[int]) -> int | None:
+    """Return the first open nexHEN service port, or None."""
+    with ThreadPoolExecutor(max_workers=len(ports)) as pool:
+        results = list(pool.map(lambda p: p if tcp_probe(host, p, timeout=0.6) else 0, ports))
+    for p in results:
+        if p:
+            return p
+    return None

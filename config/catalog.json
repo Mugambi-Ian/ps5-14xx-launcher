@@ -1,0 +1,62 @@
+{
+  "ports": {
+    "dns": 53,
+    "https": 443,
+    "elfldr": 9021,
+    "elfldr_alt": 9020,
+    "shadowmount": 10101,
+    "ps5upload_engine": 19113,
+    "ps5_discovery": 987,
+    "nexhen_services": [9028, 9090, 2121, 8080, 3232],
+    "ps5_probe": [9021, 9020, 10101, 9120, 9295]
+  },
+  "payloads": {
+    "kstuff": {
+      "label": "Kstuff 14.xx",
+      "repo": "EchoStretch/kstuff-ng",
+      "url": "https://github.com/EchoStretch/kstuff-ng/releases/latest/download/kstuff-14xx.elf",
+      "sha256_url": "https://github.com/EchoStretch/kstuff-ng/releases/latest/download/kstuff-14xx.elf.sha256",
+      "fallback_url": "https://github.com/Fenix46/kstuff-ng-14.xx/releases/latest/download/kstuff.elf",
+      "cache_path": "EchoStretch__kstuff-ng/kstuff-14xx.elf",
+      "legacy_paths": ["Fenix46__kstuff-ng-14.xx/kstuff.elf"]
+    },
+    "nexhen": {
+      "label": "nexHEN",
+      "repo": "ItsJokerZz/nexHEN",
+      "url": "https://github.com/ItsJokerZz/nexHEN/releases/latest/download/nexHEN-PS5.elf",
+      "cache_path": "ItsJokerZz__nexHEN/nexHEN-PS5.elf"
+    },
+    "shadowmount": {
+      "label": "ShadowMountPlus",
+      "repo": "drakmor/ShadowMountPlus",
+      "pinned_tag": "1.17beta13b",
+      "pinned_url": "https://github.com/drakmor/ShadowMountPlus/releases/download/1.17beta13b/shadowmountplus.elf",
+      "pinned_sha256": "ae28a25402ffa3d11edf0de835aab052d2514ac7b1a4b0a50c38ddb853b5986e",
+      "latest_url": "https://github.com/drakmor/ShadowMountPlus/releases/latest/download/shadowmountplus.elf",
+      "cache_path": "drakmor__ShadowMountPlus/shadowmountplus.elf"
+    }
+  },
+  "homebrew": [
+    { "label": "PS5Upload", "repo": "phantomptr/ps5upload", "kind": "host_app" },
+    { "label": "ShadowMountPlus", "repo": "drakmor/ShadowMountPlus", "kind": "ps5" },
+    { "label": "Kstuff 14.xx", "repo": "EchoStretch/kstuff-ng", "kind": "kstuff14xx" },
+    { "label": "PS5X360", "repo": "BrinooTk/PS5X360", "kind": "ps5" },
+    { "label": "nanoDNS", "repo": "drakmor/nanoDNS", "kind": "ps5" },
+    { "label": "eymenhuda autoloader", "repo": "eymenhuda/elnino-autoloader", "kind": "ps5" },
+    { "label": "RecompStore", "repo": "elripalda/RecompStore", "kind": "ps5" },
+    { "label": "PS5SX2", "repo": "Swordpdf/PS5SX2", "kind": "ps5" },
+    { "label": "RetroArch PS5", "repo": "mihawk-99/PS5_RetroArch", "kind": "ps5" },
+    { "label": "Nightshade", "repo": "Oliv3rmoon/Nightshade", "kind": "ps5" },
+    { "label": "KB-RPCS3", "repo": "kamb205/KB-RPCS3", "kind": "ps5" },
+    { "label": "PS5SX3", "repo": "Swordpdf/PS5SX3", "kind": "ps5" },
+    { "label": "Mariachii", "repo": "mihawk-99/PS5_Mariachii", "kind": "ps5" }
+  ],
+  "sony_ouis": [
+    "00:04:1f", "00:13:15", "00:15:c1", "00:19:c5", "00:1d:0d", "00:1f:a7",
+    "00:24:8d", "00:d9:d1", "00:e4:21", "04:76:6e", "28:0d:fc", "2c:9e:00",
+    "2c:cc:44", "4c:b9:9b", "5c:96:66", "6c:5c:14", "70:9e:29", "78:c8:81",
+    "7c:bb:8a", "90:34:fc", "a8:e3:ee", "ac:89:95", "bc:60:a7", "c0:60:09",
+    "c8:63:f1", "d4:4b:5e", "d4:f7:d5", "dc:0b:34", "e8:61:7e", "f8:46:1c",
+    "f8:d0:ac", "fc:0f:e6"
+  ]
+}

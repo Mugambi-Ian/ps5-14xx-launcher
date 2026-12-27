@@ -1,0 +1,161 @@
+"""Stdlib unit tests for ps5ctl."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from ps5ctl.commands.homebrew import matches_kind
+from ps5ctl.downloads import resolve_cached_payload, sha256_file
+from ps5ctl.elfldr import verify_elf64_x86_64
+from ps5ctl.net import (
+    DefaultRoute,
+    HostInterface,
+    discover_ps5_candidates,
+    is_valid_ipv4,
+    is_valid_port,
+    normalize_mac,
+    rank_host_ips,
+)
+from ps5ctl.paths import HOST_CERT, HOST_JS, HOST_ROOT, load_catalog
+from ps5ctl.services import HostSupervisor, detect_privilege_cmd, find_node
+
+
+class TestCatalogAndPaths(unittest.TestCase):
+    def test_catalog_contents(self) -> None:
+        cat = load_catalog()
+        repos = {item["repo"] for item in cat["homebrew"]}
+        self.assertNotIn("Press5elect/OGBox", repos)
+        self.assertNotIn("elripalda/Porpoise", repos)
+        self.assertNotIn("Press5elect/PSSwanStation", repos)
+        self.assertIn("EchoStretch/kstuff-ng", repos)
+        self.assertEqual(len(cat["homebrew"]), 13)
+        self.assertEqual(set(cat["payloads"].keys()), {"kstuff", "nexhen", "shadowmount"})
+
+    def test_submodule_paths_exist(self) -> None:
+        self.assertTrue(HOST_ROOT.is_dir())
+        self.assertTrue(HOST_JS.is_file())
+        self.assertTrue(HOST_CERT.is_file())
+
+
+class TestNetValidationAndInference(unittest.TestCase):
+    def test_ipv4_and_port_validation(self) -> None:
+        self.assertTrue(is_valid_ipv4("192.168.8.35"))
+        self.assertTrue(is_valid_ipv4("0.0.0.0"))
+        self.assertFalse(is_valid_ipv4("999.1.1.1"))
+        self.assertFalse(is_valid_ipv4("192.168.01.1"))
+        self.assertFalse(is_valid_ipv4("not-an-ip"))
+        self.assertTrue(is_valid_port(53))
+        self.assertTrue(is_valid_port(9021))
+        self.assertFalse(is_valid_port(0))
+        self.assertFalse(is_valid_port(70000))
+
+    def test_mac_normalization(self) -> None:
+        self.assertEqual(normalize_mac("28:d:fc:1:2:3"), "28:0d:fc:01:02:03")
+        self.assertEqual(normalize_mac("28-0D-FC-AA-BB-CC"), "28:0d:fc:aa:bb:cc")
+        self.assertEqual(normalize_mac("invalid"), "")
+
+    def test_ps5_candidate_ranking_and_subnet_filter(self) -> None:
+        cat = load_catalog()
+        sony_ouis = set(cat["sony_ouis"])
+        arp = [
+            ("192.168.8.1", "aa:bb:cc:dd:ee:01"),   # gateway -> excluded
+            ("192.168.8.42", "12:34:56:78:9a:bc"),  # generic neighbor
+            ("192.168.8.36", "28:0d:fc:11:22:33"),  # Sony OUI PS5
+            ("10.0.0.99", "00:04:1f:aa:bb:cc"),     # off-subnet -> excluded
+        ]
+        cands = discover_ps5_candidates(
+            host_ip="192.168.8.35",
+            netmask="255.255.255.0",
+            upstream_ip="192.168.8.1",
+            sony_ouis=sony_ouis,
+            arp_override=arp,
+            enable_probes=False,
+        )
+        self.assertEqual([c.ip for c in cands], ["192.168.8.36", "192.168.8.42"])
+        self.assertEqual(cands[0].elf_port, 9021)
+        self.assertIn("Sony MAC", cands[0].reason)
+
+    def test_host_ip_ranking_prefers_physical_default_route(self) -> None:
+        from unittest.mock import patch
+
+        fake_ifaces = [
+            HostInterface("172.17.0.1", "docker0", "255.255.0.0", "172.17.0.1/16"),
+            HostInterface("100.64.1.2", "utun3", "255.192.0.0", "100.64.1.2/10"),
+            HostInterface("192.168.8.35", "en0", "255.255.255.0", "192.168.8.35/24"),
+        ]
+        route = DefaultRoute(gateway="192.168.8.1", iface="en0", src_ip="192.168.8.35")
+        with patch("ps5ctl.net.list_host_interfaces", return_value=fake_ifaces):
+            ranked = rank_host_ips(route)
+        self.assertEqual(ranked[0].ip, "192.168.8.35")
+        self.assertGreater(ranked[0].score, ranked[1].score)
+
+
+class TestHomebrewAndElfValidation(unittest.TestCase):
+    def test_homebrew_asset_filters(self) -> None:
+        self.assertFalse(matches_kind("Nightshade-1.500.000-source.tar.gz", "ps5"))
+        self.assertFalse(matches_kind("PS5X360-source-1.0.2-changes.zip", "ps5"))
+        self.assertTrue(matches_kind("Nightshade-v1.500.000.zip", "ps5"))
+        self.assertTrue(matches_kind("kstuff-14xx.elf", "kstuff14xx"))
+        self.assertTrue(matches_kind("kstuff-14xx.elf.sha256", "kstuff14xx"))
+        self.assertFalse(matches_kind("kstuff.elf", "kstuff14xx"))
+
+    def test_elf64_validation(self) -> None:
+        cat = load_catalog()
+        sm = resolve_cached_payload("shadowmount", cat)
+        if sm is not None:
+            ok, _ = verify_elf64_x86_64(sm)
+            self.assertTrue(ok)
+            self.assertEqual(sha256_file(sm), cat["payloads"]["shadowmount"]["pinned_sha256"])
+
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tf.write(b"not an elf binary" * 10)
+            bad_path = Path(tf.name)
+        try:
+            ok, _ = verify_elf64_x86_64(bad_path)
+            self.assertFalse(ok)
+        finally:
+            bad_path.unlink(missing_ok=True)
+
+
+class TestServicesAndSupervisor(unittest.TestCase):
+    def test_unprivileged_ports_skip_elevation(self) -> None:
+        node_bin, _ = find_node()
+        self.assertEqual(detect_privilege_cmd(5353, 8443, node_bin), "")
+
+    def test_supervisor_clean_startup_and_stop(self) -> None:
+        node_bin, _ = find_node()
+        with tempfile.TemporaryDirectory() as tmp:
+            dummy_js = Path(tmp) / "dummy_host.js"
+            dummy_cert = Path(tmp) / "dummy.pem"
+            dummy_cert.write_text("cert", encoding="utf-8")
+            dummy_js.write_text(
+                'console.log("[t] https 127.0.0.1:8443 root=/tmp");\n'
+                'console.log("[t] dns 127.0.0.1:5353 upstream=1.1.1.1");\n'
+                "setInterval(() => {}, 10000);\n",
+                encoding="utf-8",
+            )
+            sup = HostSupervisor(
+                node_bin=node_bin,
+                ip="127.0.0.1",
+                upstream="1.1.1.1",
+                dns_port=5353,
+                https_port=8443,
+                priv_cmd="",
+                host_js=dummy_js,
+                host_root=Path(tmp),
+                host_cert=dummy_cert,
+            )
+            with sup:
+                self.assertTrue(sup.is_alive())
+            self.assertFalse(sup.is_alive())
+            if sup.log_file:
+                sup.log_file.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

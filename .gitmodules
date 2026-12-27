@@ -1,0 +1,3 @@
+[submodule "ps5-14xx-host"]
+	path = ps5-14xx-host
+	url = https://github.com/Edigax/ps5-14xx-host.git

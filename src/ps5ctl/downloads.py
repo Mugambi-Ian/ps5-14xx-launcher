@@ -1,0 +1,265 @@
+"""Atomic HTTPS downloads, SHA-256 verification, GitHub release helpers, and payload staging."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+
+from .elfldr import verify_elf64_x86_64
+from .paths import DOWNLOADS_DIR
+
+
+USER_AGENT = "ps5ctl/1.0"
+
+
+def github_headers() -> dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": USER_AGENT,
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_sidecar_sha256(path: Path) -> str:
+    sidecar = path.with_name(path.name + ".sha256")
+    if not sidecar.is_file():
+        return ""
+    try:
+        token = sidecar.read_text(encoding="utf-8").strip().split()[0].lower()
+        return token if re.fullmatch(r"[0-9a-f]{64}", token) else ""
+    except (OSError, IndexError):
+        return ""
+
+
+def write_sidecar_sha256(path: Path, digest: str) -> None:
+    sidecar = path.with_name(path.name + ".sha256")
+    sidecar.write_text(f"{digest}  {path.name}\n", encoding="utf-8")
+
+
+def get_json(url: str, headers: dict[str, str] | None = None, retries: int = 2, timeout: int = 30) -> dict[str, Any]:
+    last_exc: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=headers or github_headers())
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.load(resp)
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if isinstance(exc, urllib.error.HTTPError) and exc.code in {401, 403, 404}:
+                raise
+            if attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
+
+
+def download_atomic(
+    url: str,
+    dest: Path,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+    resume: bool = False,
+    retries: int = 2,
+    timeout: int = 120,
+) -> Path:
+    """Download over HTTPS into a .part file, verify size/SHA-256, and move atomically."""
+    if not url.startswith("https://"):
+        raise ValueError(f"Refusing non-HTTPS download URL: {url!r}")
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_name(f"{dest.name}.part") if resume else dest.with_name(f"{dest.name}.part.{os.getpid()}")
+    last_exc: Exception | None = None
+
+    for attempt in range(retries + 1):
+        try:
+            resume_at = partial.stat().st_size if (resume and partial.exists()) else 0
+            if expected_size is not None and resume_at >= expected_size:
+                partial.unlink(missing_ok=True)
+                resume_at = 0
+            headers = {"User-Agent": USER_AGENT}
+            if resume_at:
+                headers["Range"] = f"bytes={resume_at}-"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                final_url = resp.geturl()
+                if not final_url.startswith("https://"):
+                    raise IOError(f"Refusing non-HTTPS redirect to {final_url!r}")
+                append = resume and resume_at > 0 and resp.status == 206
+                mode = "ab" if append else "wb"
+                with partial.open(mode) as out:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+            if not partial.is_file() or partial.stat().st_size == 0:
+                raise IOError(f"Empty download from {url}")
+            if expected_size is not None and partial.stat().st_size != expected_size:
+                raise IOError(
+                    f"Incomplete download for {dest.name}: {partial.stat().st_size}/{expected_size} bytes"
+                )
+            if expected_sha256:
+                actual = sha256_file(partial)
+                if actual != expected_sha256.lower():
+                    partial.unlink(missing_ok=True)
+                    raise IOError(f"SHA-256 mismatch for {dest.name} (expected {expected_sha256}, got {actual})")
+            partial.replace(dest)
+            return dest
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if not resume:
+                partial.unlink(missing_ok=True)
+            if isinstance(exc, urllib.error.HTTPError) and exc.code in {401, 403, 404}:
+                raise
+            if attempt < retries:
+                time.sleep(2 * (attempt + 1))
+
+    assert last_exc is not None
+    raise last_exc
+
+
+def fetch_remote_sha256(url: str) -> str:
+    if not url.startswith("https://"):
+        return ""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            token = resp.read(256).decode("utf-8", "replace").strip().split()[0].lower()
+            return token if re.fullmatch(r"[0-9a-f]{64}", token) else ""
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, IndexError):
+        return ""
+
+
+def resolve_cached_payload(name: str, catalog: dict[str, Any]) -> Path | None:
+    spec = catalog["payloads"][name]
+    primary = DOWNLOADS_DIR / spec["cache_path"]
+    if primary.is_file():
+        return primary
+    for rel in spec.get("legacy_paths", []):
+        legacy = DOWNLOADS_DIR / rel
+        if legacy.is_file():
+            return legacy
+    return None
+
+
+def ensure_payload(
+    name: str,
+    catalog: dict[str, Any],
+    update: bool = False,
+    strict: bool = False,
+    custom_path: Path | None = None,
+) -> Path:
+    """Resolve, download (atomically if needed), and validate a cataloged PS5 payload ELF."""
+    spec = catalog["payloads"][name]
+    label = spec["label"]
+
+    if custom_path is not None:
+        if not custom_path.is_file():
+            raise FileNotFoundError(f"Specified {label} file not found: {custom_path}")
+        ok, detail = verify_elf64_x86_64(custom_path)
+        if not ok:
+            raise ValueError(f"{label} failed validation: {detail}")
+        return custom_path
+
+    primary = DOWNLOADS_DIR / spec["cache_path"]
+    existing = None if update else resolve_cached_payload(name, catalog)
+
+    if name == "kstuff":
+        target = existing or primary
+        if update or existing is None:
+            print(f"Downloading {label} ({spec['repo']})...")
+            try:
+                expected = fetch_remote_sha256(spec.get("sha256_url", ""))
+                download_atomic(spec["url"], primary, expected_sha256=expected or None)
+                if expected:
+                    write_sidecar_sha256(primary, expected)
+                    print(f"Verified {label} SHA-256: {expected}")
+                target = primary
+            except Exception as exc:
+                fallback_url = spec.get("fallback_url")
+                if not fallback_url:
+                    raise
+                print(f"WARNING: Primary Kstuff download failed ({exc}); trying fallback...")
+                download_atomic(fallback_url, primary)
+                target = primary
+
+    elif name == "nexhen":
+        target = existing or primary
+        if update or existing is None:
+            print(f"Downloading latest {label} PS5 payload...")
+            download_atomic(spec["url"], primary)
+            digest = sha256_file(primary)
+            write_sidecar_sha256(primary, digest)
+            print(f"Cached {primary.name} (SHA-256: {digest})")
+            target = primary
+        else:
+            sidecar = read_sidecar_sha256(target)
+            if sidecar:
+                actual = sha256_file(target)
+                if actual != sidecar:
+                    msg = f"Cached {label} checksum changed (expected {sidecar}, got {actual})"
+                    if strict:
+                        raise IOError(msg)
+                    print(f"WARNING: {msg}")
+
+    elif name == "shadowmount":
+        target = existing or primary
+        pinned_sha = spec["pinned_sha256"].lower()
+        if update:
+            print(f"Downloading latest {label} payload...")
+            download_atomic(spec["latest_url"], primary)
+            digest = sha256_file(primary)
+            write_sidecar_sha256(primary, digest)
+            print(f"Downloaded {primary.name} (SHA-256: {digest})")
+            target = primary
+        elif existing is None:
+            print(f"Downloading pinned {label} ({spec['pinned_tag']})...")
+            download_atomic(spec["pinned_url"], primary, expected_sha256=pinned_sha)
+            print(f"Verified {label} {spec['pinned_tag']} SHA-256.")
+            target = primary
+        else:
+            actual = sha256_file(target)
+            sidecar = read_sidecar_sha256(target)
+            if actual != pinned_sha and (not sidecar or actual != sidecar):
+                print(f"WARNING: Local {label} checksum differs from pinned {spec['pinned_tag']}.")
+                print(f"  Expected ({spec['pinned_tag']}): {pinned_sha}")
+                print(f"  Actual   (local):       {actual}")
+                if strict:
+                    raise IOError(f"Refusing unverified {label} under --strict-checksums.")
+                choice = input(
+                    f"{label} mismatch: [r]e-download pinned {spec['pinned_tag']}, [u]se local ELF, or [a]bort? [r/u/a] "
+                ).strip().lower()
+                if choice == "r":
+                    download_atomic(spec["pinned_url"], primary, expected_sha256=pinned_sha)
+                    target = primary
+                elif choice != "u":
+                    raise IOError(f"Aborted due to {label} checksum mismatch.")
+    else:
+        raise KeyError(f"Unknown payload name: {name}")
+
+    ok, detail = verify_elf64_x86_64(target)
+    if not ok:
+        raise ValueError(f"{label} failed ELF64 x86-64 validation ({target}): {detail}")
+    return target
