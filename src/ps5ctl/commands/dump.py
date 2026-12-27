@@ -15,7 +15,7 @@ from ..transfer import (
     normalize_ps5_path,
     resolve_ps5_ip,
     upload_directory,
-    upload_file_ftp,
+    upload_file,
 )
 from ..ui import ui
 
@@ -61,19 +61,27 @@ def run_dump(args: argparse.Namespace) -> int:
     ui.blank()
     meter = TransferMeter(total_bytes=total_bytes, total_files=file_count)
     if source.is_file():
-        if args.via == "ps5upload":
-            raise ValueError("Single-file transfer uses FTP (:2121); use --via auto or --via ftp (or `ps5ctl install` for .pkg/.elf).")
         with ui.spinner(f"Uploading {source.name} -> {remote_dest}...") as sp:
             def _file_prog(sent: int, _total: int) -> None:
                 rate, eta = meter.update(sent, 0)
                 if meter.should_emit():
                     sp.update(meter.format_status(source.name, rate, eta, show_files=False))
 
-            upload_file_ftp(ps5_ip, args.ftp_port, source, remote_dest, on_progress=_file_prog)
+            transport, note = upload_file(
+                source,
+                remote_dest,
+                ps5_ip=ps5_ip,
+                engine_url=args.engine_url,
+                ftp_port=args.ftp_port,
+                via=args.via,
+                on_progress=_file_prog,
+            )
         meter.update(total_bytes, 1)
+        if note:
+            ui.sub(note)
         ui.ok(
             f"Uploaded {source.name} ({format_bytes(total_bytes)} in {meter.format_summary()})",
-            f"{ps5_ip}:{remote_dest} via FTP :{args.ftp_port}",
+            f"{ps5_ip}:{remote_dest} via {transport}",
         )
     else:
         with ui.spinner(f"Uploading {source.name} ({file_count:,} files) -> {remote_dest}...") as sp:
@@ -89,6 +97,7 @@ def run_dump(args: argparse.Namespace) -> int:
                 engine_url=args.engine_url,
                 ftp_port=args.ftp_port,
                 via=args.via,
+                workers=args.workers,
                 on_progress=_dir_prog,
             )
         meter.update(total_bytes, file_count)

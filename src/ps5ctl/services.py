@@ -323,16 +323,91 @@ class PS5UploadClient:
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
             return False
 
-    def install_pkg(self, ps5_addr: str, host_file: Path) -> dict[str, Any]:
-        res = _http_json(
-            "POST",
-            f"{self.base}/api/pkg/install",
-            {"ps5_addr": ps5_addr, "host_file": str(host_file)},
-            timeout=1800.0,
+    def send_helper(self, ps5_addr: str) -> bool:
+        """Ask the running PS5Upload engine to send its bundled helper payload to elfldr (:9021)."""
+        url = f"{self.base}/api/payload/send?host={quote(ps5_addr, safe='')}&confirm_friends=1"
+        req = urllib.request.Request(
+            url,
+            data=b"",
+            headers={"Accept": "application/json", "X-Confirm-Friends": "1"},
+            method="POST",
         )
-        if res.get("error"):
-            raise RuntimeError(str(res["error"]))
-        return res
+        try:
+            with urllib.request.urlopen(req, timeout=20.0) as resp:
+                if not (200 <= resp.status < 300):
+                    return False
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
+            return False
+        # Wait briefly for the PS5Upload AVA1 helper on port 9120 to start listening.
+        for _ in range(15):
+            if tcp_probe(ps5_addr, 9120, timeout=0.6):
+                return True
+            time.sleep(0.4)
+        return tcp_probe(ps5_addr, 9120, timeout=1.0)
+
+    def _poll_job(self, job_id: str, on_progress=None) -> dict[str, Any]:
+        while True:
+            job = _http_json("GET", f"{self.base}/api/jobs/{quote(str(job_id), safe='')}", timeout=30.0)
+            job_data = job.get("job", job)
+            if on_progress is not None:
+                done_b = int(
+                    job_data.get("bytes_sent")
+                    or job_data.get("sent_bytes")
+                    or job_data.get("transferred_bytes")
+                    or 0
+                )
+                tot_b = int(job_data.get("bytes_total") or job_data.get("total_bytes") or 0)
+                done_f = int(job_data.get("files_done") or job_data.get("files_sent") or 0)
+                tot_f = int(job_data.get("files_total") or job_data.get("total_files") or 0)
+                if done_b > 0 or done_f > 0:
+                    on_progress(done_f, tot_f, done_b, tot_b)
+            status = str(job_data.get("status", job.get("status", ""))).lower()
+            if status in {"done", "failed", "cancelled", "interrupted"}:
+                if status != "done":
+                    err_reason = str(job_data.get("error_reason", ""))
+                    err_msg = str(job_data.get("error", job))
+                    raise RuntimeError(f"{err_reason}: {err_msg}" if err_reason else f"Upload job {job_id} {status}: {err_msg}")
+                return job
+            time.sleep(0.5)
+
+    def _run_with_auto_helper(self, ps5_addr: str, fn):
+        try:
+            return fn()
+        except Exception as exc:
+            if "helper_not_ava1" in str(exc) and self.send_helper(ps5_addr):
+                return fn()
+            raise
+
+    def install_pkg(self, ps5_addr: str, host_file: Path) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            res = _http_json(
+                "POST",
+                f"{self.base}/api/pkg/install",
+                {"ps5_addr": ps5_addr, "host_file": str(host_file)},
+                timeout=1800.0,
+            )
+            if res.get("error"):
+                raise RuntimeError(str(res["error"]))
+            return res
+
+        return self._run_with_auto_helper(ps5_addr, _do)
+
+    def upload_file(self, ps5_addr: str, src_file: Path, dest_path: str, on_progress=None) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            res = _http_json(
+                "POST",
+                f"{self.base}/api/transfer/file",
+                {"addr": ps5_addr, "src": str(src_file), "dest": dest_path},
+                timeout=1800.0,
+            )
+            job_id = res.get("job_id")
+            if not job_id:
+                if res.get("error"):
+                    raise RuntimeError(str(res["error"]))
+                return res
+            return self._poll_job(str(job_id), on_progress=on_progress)
+
+        return self._run_with_auto_helper(ps5_addr, _do)
 
     def upload_dir(
         self,
@@ -341,33 +416,21 @@ class PS5UploadClient:
         dest_root: str,
         on_progress=None,
     ) -> dict[str, Any]:
-        res = _http_json(
-            "POST",
-            f"{self.base}/api/transfer/dir",
-            {"addr": ps5_addr, "src_dir": str(src_dir), "dest_root": dest_root, "resume": True},
-            timeout=1800.0,
-        )
-        job_id = res.get("job_id")
-        if not job_id:
-            if res.get("error"):
-                raise RuntimeError(str(res["error"]))
-            return res
-        while True:
-            job = _http_json("GET", f"{self.base}/api/jobs/{quote(str(job_id), safe='')}", timeout=30.0)
-            job_data = job.get("job", job)
-            if on_progress is not None:
-                done_b = int(job_data.get("bytes_sent", job_data.get("sent_bytes", 0)) or 0)
-                tot_b = int(job_data.get("bytes_total", job_data.get("total_bytes", 0)) or 0)
-                done_f = int(job_data.get("files_done", job_data.get("files_sent", 0)) or 0)
-                tot_f = int(job_data.get("files_total", job_data.get("total_files", 0)) or 0)
-                if done_b > 0 or done_f > 0:
-                    on_progress(done_f, tot_f, done_b, tot_b)
-            status = str(job_data.get("status", job.get("status", ""))).lower()
-            if status in {"done", "failed", "cancelled", "interrupted"}:
-                if status != "done":
-                    raise RuntimeError(f"Upload job {job_id} ended with status {status}: {json.dumps(job)}")
-                return job
-            time.sleep(1.0)
+        def _do() -> dict[str, Any]:
+            res = _http_json(
+                "POST",
+                f"{self.base}/api/transfer/dir",
+                {"addr": ps5_addr, "src_dir": str(src_dir), "dest_root": dest_root, "skip_existing": "fast"},
+                timeout=1800.0,
+            )
+            job_id = res.get("job_id")
+            if not job_id:
+                if res.get("error"):
+                    raise RuntimeError(str(res["error"]))
+                return res
+            return self._poll_job(str(job_id), on_progress=on_progress)
+
+        return self._run_with_auto_helper(ps5_addr, _do)
 
     def launch_if_installed(self) -> bool:
         """Best-effort optional launch of PS5Upload companion app across macOS, Linux, Windows."""

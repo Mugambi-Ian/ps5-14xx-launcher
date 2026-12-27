@@ -155,7 +155,7 @@ def run_install(args: argparse.Namespace) -> int:
                     sp.update(meter.format_status(title_id, rate, eta, show_files=True))
 
             transport, note = upload_directory(
-                target, remote_dir, ps5_ip, args.engine_url, ftp_port=args.ftp_port, via=args.via, on_progress=_dir_prog
+                target, remote_dir, ps5_ip, args.engine_url, ftp_port=args.ftp_port, via=args.via, workers=args.workers, on_progress=_dir_prog
             )
         meter.update(total_bytes, file_count)
         if note:
@@ -192,7 +192,7 @@ def run_install(args: argparse.Namespace) -> int:
                         sp.update(meter.format_status(title_id, rate, eta, show_files=True))
 
                 transport, note = upload_directory(
-                    extracted, remote_dir, ps5_ip, args.engine_url, ftp_port=args.ftp_port, via=args.via, on_progress=_zip_prog
+                    extracted, remote_dir, ps5_ip, args.engine_url, ftp_port=args.ftp_port, via=args.via, workers=args.workers, on_progress=_zip_prog
                 )
             meter.update(b_tot, f_cnt)
             if note:
