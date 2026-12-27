@@ -20,6 +20,8 @@ Requires **Python 3.9+** (stdlib only, no pip packages) and **Node.js >= 18.3** 
 ./ps5ctl host --dry-run           # Preview inferred IPs and ports without starting
 ./ps5ctl payload list             # Show cached payloads and checksums
 ./ps5ctl payload send nexhen      # Send kstuff, nexhen, shadowmount, or any local .elf
+./ps5ctl dump <src> <ps5-dest>    # Upload a local file or folder to the PS5 (PS5Upload or FTP)
+./ps5ctl install <path>           # Install a .pkg, .zip, PPSA* folder, or .elf onto the PS5
 ./ps5ctl homebrew list            # Show configured homebrew projects
 ./ps5ctl homebrew sync --workers 8 # Download & deploy homebrew via PS5Upload + ShadowMountPlus
 ./ps5ctl doctor                   # Check Node, LAN IP/ports, PS5 discovery, and cached ELFs

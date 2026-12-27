@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import sys
 import time
 from typing import Any
 
@@ -31,6 +30,7 @@ from ..services import (
     find_node,
     probe_nexhen_service,
 )
+from ..ui import sanitize, ui
 
 
 def _select_host_ip(args: argparse.Namespace, route, state: dict[str, Any]) -> tuple[str, str, str, str]:
@@ -46,25 +46,25 @@ def _select_host_ip(args: argparse.Namespace, route, state: dict[str, Any]) -> t
     if not candidates:
         if not args.interactive:
             raise ValueError("No active LAN IPv4 address could be inferred. Pass --ip <IPv4>.")
-        entered = input("No active LAN IPv4 found. Enter this host's LAN IPv4: ").strip()
+        entered = ui.prompt("No active LAN IPv4 found. Enter this host's LAN IPv4: ")
         if not is_valid_ipv4(entered):
             raise ValueError(f"Invalid host IPv4: {entered}")
         return entered, "", "255.255.255.0", "entered manually"
 
     if not args.interactive or len(candidates) == 1:
         top = candidates[0]
-        return top.ip, top.iface, top.netmask, f"inferred ({top.reason})"
+        return top.ip, top.iface, top.netmask, top.reason
 
-    print("Inferred host LAN IPv4 candidates:")
+    ui.section("Host LAN IPv4 candidates")
     for idx, c in enumerate(candidates, 1):
-        tag = " [Recommended]" if idx == 1 else ""
-        print(f"  {idx}) {c.ip:15s}  ({c.iface}, {c.cidr})  {c.reason}{tag}")
-    choice = input("Select host LAN IP [1] (or type IPv4): ").strip() or "1"
+        tag = " (recommended)" if idx == 1 else ""
+        ui.sub(f"{idx}) {c.ip}  {c.iface} ({c.cidr}) — {c.reason}{tag}")
+    choice = ui.prompt("Select host LAN IP [1] (or type IPv4): ") or "1"
     if is_valid_ipv4(choice):
         return choice, "", "255.255.255.0", "entered manually"
     if choice.isdigit() and 1 <= int(choice) <= len(candidates):
         picked = candidates[int(choice) - 1]
-        return picked.ip, picked.iface, picked.netmask, f"inferred ({picked.reason})"
+        return picked.ip, picked.iface, picked.netmask, picked.reason
     raise ValueError(f"Invalid host IP selection: {choice}")
 
 
@@ -79,27 +79,26 @@ def _select_host_port(
     if explicit_port is not None:
         if not is_valid_port(explicit_port):
             raise ValueError(f"Invalid {proto.upper()} port: {explicit_port}")
-        return explicit_port, "provided via CLI"
+        return explicit_port, "CLI"
 
     status, detail = check_host_port(proto, bind_ip, default_port)
     if status != "in_use":
-        return default_port, f"inferred protocol default ({detail})"
+        return default_port, detail
 
     alt = find_free_port(proto, bind_ip, fallbacks)
-    print(f"WARNING: Host {proto.upper()} port {default_port} on {bind_ip} appears occupied by {detail}.", file=sys.stderr)
-    print(
-        f"WARNING: PS5 User's Guide requires port {default_port} directly (alternate port {alt} needs redirection).",
-        file=sys.stderr,
+    ui.warn(
+        f"Host {proto.upper()} port {default_port} on {bind_ip} is occupied by {detail}",
+        f"PS5 User's Guide requires port {default_port} directly (free alternate: {alt})",
     )
     if not interactive:
-        return default_port, f"protocol required (conflict: {detail}; free alt: {alt})"
-    choice = input(f"{proto.upper()} port [{default_port}] (or type {alt} for free alternate): ").strip()
+        return default_port, f"conflict: {detail}; alt {alt}"
+    choice = ui.prompt(f"{proto.upper()} port [{default_port}] (or type {alt}): ")
     if not choice:
-        return default_port, f"protocol default (warning: {detail} active)"
+        return default_port, f"conflict: {detail}"
     if not choice.isdigit() or not is_valid_port(int(choice)):
         raise ValueError(f"Invalid port: {choice}")
     port = int(choice)
-    return port, f"free alternate (port {default_port} busy: {detail})"
+    return port, f"alternate (port {default_port} busy)"
 
 
 def _wait_for_elfldr(
@@ -116,61 +115,58 @@ def _wait_for_elfldr(
     settle_secs: float = 4.0,
 ) -> tuple[str, int]:
     if interactive:
-        input("When the PS5 exploit finishes and elfldr is ready, press Enter to continue... ")
-    else:
-        print(f"Waiting for PS5 elfldr (polling every {int(poll_secs)}s; press Ctrl-C to stop)...")
+        ui.prompt("Press Enter once the PS5 exploit finishes and elfldr is ready: ")
 
     seen_dns = False
     seen_elfldr_dl = False
     tick = 0
 
-    while True:
-        log_text = supervisor.read_log()
-        if not seen_dns and "dns match " in log_text:
-            seen_dns = True
-            print("  [host] PS5 opened User's Guide (manuals.playstation matched).")
-        if not seen_elfldr_dl and "elfldr.elf" in log_text:
-            seen_elfldr_dl = True
-            print(f"  [host] PS5 fetched elfldr.elf; waiting for TCP {elf_port} to open...")
+    with ui.spinner(f"Waiting for PS5 elfldr on {ps5_addr or 'LAN'}:{elf_port}...") as sp:
+        while True:
+            log_text = supervisor.read_log()
+            if not seen_dns and "dns match " in log_text:
+                seen_dns = True
+                sp.update("PS5 opened User's Guide — waiting for elfldr.elf...")
+                ui.sub("PS5 opened User's Guide (manuals.playstation matched)")
+            if not seen_elfldr_dl and "elfldr.elf" in log_text:
+                seen_elfldr_dl = True
+                sp.update(f"PS5 fetched elfldr.elf — probing TCP {elf_port}...")
+                ui.sub(f"PS5 fetched elfldr.elf; waiting for port {elf_port}")
 
-        if ps5_addr:
-            if tcp_probe(ps5_addr, elf_port, timeout=1.2):
-                print(f"PS5 ELF loader detected on {ps5_addr}:{elf_port}.")
-                break
-            alt_port = 9021 if elf_port == 9020 else 9020
-            if tcp_probe(ps5_addr, alt_port, timeout=0.9):
-                print(f"PS5 ELF loader detected on alternate port {ps5_addr}:{alt_port} (switching from {elf_port}).")
-                elf_port = alt_port
-                break
-
-        if not ps5_addr or tick % 5 == 4:
-            for cand in discover_ps5_candidates(host_ip, netmask, upstream, sony_ouis, shadowmount_port):
-                if 9021 in cand.open_ports or 9020 in cand.open_ports:
-                    ps5_addr = cand.ip
-                    elf_port = cand.elf_port
-                    print(f"Auto-detected active PS5 ELF loader at {ps5_addr}:{elf_port} ({cand.reason}).")
+            if ps5_addr:
+                if tcp_probe(ps5_addr, elf_port, timeout=1.2):
                     break
-                if not ps5_addr and cand.score >= 75:
-                    ps5_addr = cand.ip
-                    print(f"  [lan] Detected PS5 at {ps5_addr} ({cand.reason}); waiting for port {elf_port}...")
-            else:
-                if not supervisor.is_alive():
-                    raise RuntimeError("Exploit host exited unexpectedly while waiting for PS5.")
-                tick += 1
-                time.sleep(poll_secs)
-                continue
-            break
+                alt_port = 9021 if elf_port == 9020 else 9020
+                if tcp_probe(ps5_addr, alt_port, timeout=0.9):
+                    elf_port = alt_port
+                    break
 
-        if not supervisor.is_alive():
-            raise RuntimeError("Exploit host exited unexpectedly while waiting for PS5.")
-        tick += 1
-        time.sleep(poll_secs)
+            if not ps5_addr or tick % 5 == 4:
+                found = False
+                for cand in discover_ps5_candidates(host_ip, netmask, upstream, sony_ouis, shadowmount_port):
+                    if 9021 in cand.open_ports or 9020 in cand.open_ports:
+                        ps5_addr = cand.ip
+                        elf_port = cand.elf_port
+                        found = True
+                        break
+                    if not ps5_addr and cand.score >= 75:
+                        ps5_addr = cand.ip
+                        sp.update(f"Detected PS5 at {ps5_addr} — waiting for TCP {elf_port}...")
+                if found:
+                    break
+
+            if not supervisor.is_alive():
+                raise RuntimeError("Exploit host exited unexpectedly while waiting for PS5.")
+            tick += 1
+            time.sleep(poll_secs)
+
+    ui.ok(f"PS5 elfldr ready at {ps5_addr}:{elf_port}")
 
     if not seen_elfldr_dl and "elfldr.elf" in supervisor.read_log():
         seen_elfldr_dl = True
     if seen_elfldr_dl and settle_secs > 0:
-        print(f"Letting elfldr + Payload Manager settle ({int(settle_secs)}s)...")
-        time.sleep(settle_secs)
+        with ui.spinner(f"Settling elfldr + Payload Manager ({int(settle_secs)}s)..."):
+            time.sleep(settle_secs)
         if not tcp_probe(ps5_addr, elf_port, timeout=2.5):
             raise RuntimeError(f"PS5 elfldr at {ps5_addr}:{elf_port} stopped responding during settle.")
 
@@ -184,8 +180,9 @@ def _stream_log_forever(supervisor: HostSupervisor) -> None:
         while supervisor.is_alive():
             line = f.readline()
             if line:
-                sys.stdout.write(line)
-                sys.stdout.flush()
+                cleaned = sanitize(line).strip()
+                if cleaned:
+                    ui.sub(cleaned)
             else:
                 time.sleep(0.25)
 
@@ -203,10 +200,9 @@ def run_host(args: argparse.Namespace) -> int:
     if args.upstream:
         if not is_valid_ipv4(args.upstream):
             raise ValueError(f"Invalid upstream DNS IPv4: {args.upstream}")
-        upstream, upstream_reason = args.upstream, "provided via --upstream"
+        upstream, upstream_reason = args.upstream, "CLI"
     else:
-        upstream, up_detail = infer_upstream_dns(host_ip, route, last_upstream=str(state.get("upstream", "")))
-        upstream_reason = f"inferred ({up_detail})"
+        upstream, upstream_reason = infer_upstream_dns(host_ip, route, last_upstream=str(state.get("upstream", "")))
 
     dns_port, dns_reason = _select_host_port(
         "udp", host_ip, ports_cfg["dns"], args.dns_port, [5353, 5300, 5354, 5355], args.interactive
@@ -220,46 +216,46 @@ def run_host(args: argparse.Namespace) -> int:
         raise ValueError(f"Invalid ShadowMountPlus port: {shadowmount_port}")
 
     ps5_addr = args.ps5_ip or ""
-    ps5_reason = "provided via --ps5-ip" if ps5_addr else ""
+    ps5_reason = "CLI" if ps5_addr else ""
     elf_port = args.elf_port or ports_cfg["elfldr"]
-    elf_reason = "provided via --elf-port" if args.elf_port else "ElNino elfldr protocol default"
+    elf_reason = "CLI" if args.elf_port else "elfldr default"
 
     if not args.host_only and not ps5_addr:
-        print(f"Scanning LAN ({host_ip}/{host_mask}) for PS5 (UDP 987, Sony OUI, active ports)...")
-        cands = discover_ps5_candidates(
-            host_ip, host_mask, upstream, sony_ouis, shadowmount_port, last_ps5_ip=str(state.get("ps5_ip", ""))
-        )
-        if cands and (not args.interactive):
+        with ui.spinner(f"Scanning LAN ({host_ip}/{host_mask}) for PS5..."):
+            cands = discover_ps5_candidates(
+                host_ip, host_mask, upstream, sony_ouis, shadowmount_port, last_ps5_ip=str(state.get("ps5_ip", ""))
+            )
+        if cands and not args.interactive:
             if cands[0].score >= 35:
                 ps5_addr = cands[0].ip
-                ps5_reason = f"inferred ({cands[0].reason})"
+                ps5_reason = cands[0].reason
                 if not args.elf_port:
                     elf_port = cands[0].elf_port
                     elf_reason = cands[0].elf_port_reason
             else:
-                ps5_reason = "will auto-detect on LAN once PS5 runs exploit"
+                ps5_reason = "auto-detect when exploit runs"
         elif cands and args.interactive:
-            print("Inferred PS5 target candidates:")
+            ui.section("PS5 LAN candidates")
             for idx, c in enumerate(cands, 1):
-                tag = " [Recommended]" if idx == 1 and c.score >= 35 else ""
-                print(f"  {idx}) {c.ip:15s}  port {c.elf_port:<5d}  {c.reason}{tag}")
-            prompt = "Select PS5 IP [1] (or type IPv4): " if cands[0].score >= 35 else "Pick number, enter IPv4, or press Enter to detect after exploit: "
-            choice = input(prompt).strip()
+                tag = " (recommended)" if idx == 1 and c.score >= 35 else ""
+                ui.sub(f"{idx}) {c.ip}:{c.elf_port} — {c.reason}{tag}")
+            prompt = "Select PS5 IP [1] (or type IPv4): " if cands[0].score >= 35 else "Pick number, enter IPv4, or Enter to auto-detect: "
+            choice = ui.prompt(prompt)
             if not choice and cands[0].score >= 35:
                 choice = "1"
             if is_valid_ipv4(choice):
-                ps5_addr, ps5_reason = choice, "entered manually"
+                ps5_addr, ps5_reason = choice, "manual"
             elif choice.isdigit() and 1 <= int(choice) <= len(cands):
                 picked = cands[int(choice) - 1]
-                ps5_addr, ps5_reason = picked.ip, f"inferred ({picked.reason})"
+                ps5_addr, ps5_reason = picked.ip, picked.reason
                 if not args.elf_port:
                     elf_port, elf_reason = picked.elf_port, picked.elf_port_reason
             elif not choice:
-                ps5_reason = "will auto-detect after exploit"
+                ps5_reason = "auto-detect when exploit runs"
             else:
                 raise ValueError(f"Invalid PS5 selection: {choice}")
         else:
-            ps5_reason = "will auto-detect on LAN once PS5 runs exploit"
+            ps5_reason = "auto-detect when exploit runs"
 
     if ps5_addr:
         if not is_valid_ipv4(ps5_addr):
@@ -271,28 +267,29 @@ def run_host(args: argparse.Namespace) -> int:
 
     priv_cmd = detect_privilege_cmd(dns_port, https_port, node_bin)
 
-    iface_label = f" ({host_iface})" if host_iface else ""
-    print(f"\nPS5 14.xx host recommendations ({os_kind()})")
-    print(f"  Host files:          {HOST_ROOT}")
-    print(f"  Host LAN IP:         {host_ip}{iface_label}  [{ip_reason}]")
-    print(f"  Host DNS / HTTPS:    UDP {dns_port} ({dns_reason}), TCP {https_port} ({https_reason})")
-    print(f"  Upstream DNS:        {upstream}  [{upstream_reason}]")
+    port_note = dns_reason if dns_reason == https_reason else f"{dns_reason} / {https_reason}"
+    ui.header("ps5ctl host", f"{os_kind()} · Node {node_ver}")
+    rows: list[tuple[str, str, str]] = [
+        ("Host IP", f"{host_ip} ({host_iface})" if host_iface else host_ip, ip_reason),
+        ("DNS / HTTPS", f"UDP {dns_port}, TCP {https_port}", port_note),
+        ("Upstream DNS", upstream, upstream_reason),
+    ]
     if not args.host_only:
-        print(f"  PS5 target:          {ps5_addr or '<auto-detect on exploit>'}:{elf_port}  [{ps5_reason}; {elf_reason}]")
-        print(f"  ShadowMountPlus API: port {shadowmount_port}")
-        mode = "manual (--interactive)" if args.interactive else f"automatic (probe-driven; Kstuff settle {args.kstuff_delay}s)"
-        print(f"  Stage progression:   {mode}")
-    print(f"  Node.js:             {node_bin} ({node_ver})")
-    print(f"  Privilege elevation: {priv_cmd or 'none (direct)'}")
+        rows.append(("PS5 Target", f"{ps5_addr or '<auto-detect>'}:{elf_port}", f"{ps5_reason} · {elf_reason}"))
+        mode = "manual (--interactive)" if args.interactive else f"auto (Kstuff settle {args.kstuff_delay}s)"
+        rows.append(("Progression", mode, f"ShadowMountPlus :{shadowmount_port}"))
+    rows.append(("Privilege", priv_cmd or "none (direct)", str(HOST_ROOT.name)))
+    ui.kv_block(rows)
 
     if args.dry_run:
-        print("\nDry run complete; host was not started.")
+        ui.blank()
+        ui.ok("Dry run complete", "Host was not started")
         return 0
 
     if args.interactive:
-        confirm = input("Start exploit host with these recommendations? [Y/n] ").strip().lower()
+        confirm = ui.prompt("Start exploit host with these settings? [Y/n] ").lower()
         if confirm in {"n", "no"}:
-            print("Cancelled.")
+            ui.skip("Cancelled")
             return 0
 
     save_state({"host_ip": host_ip, "upstream": upstream, "ps5_ip": ps5_addr, "elf_port": elf_port})
@@ -300,6 +297,7 @@ def run_host(args: argparse.Namespace) -> int:
     if not args.no_ps5upload:
         PS5UploadClient(args.engine_url).launch_if_installed()
 
+    ui.section("Starting exploit host")
     with HostSupervisor(
         node_bin=node_bin,
         ip=host_ip,
@@ -308,8 +306,7 @@ def run_host(args: argparse.Namespace) -> int:
         https_port=https_port,
         priv_cmd=priv_cmd,
     ) as supervisor:
-        print(supervisor.read_log().strip())
-        print(f"PS5 exploit host listening (DNS {host_ip}:{dns_port}, HTTPS {host_ip}:{https_port}).")
+        ui.ok(f"Host listening on DNS {host_ip}:{dns_port} and HTTPS {host_ip}:{https_port}")
 
         if not args.host_only:
             kstuff_path = (
@@ -337,91 +334,105 @@ def run_host(args: argparse.Namespace) -> int:
                 else None
             )
 
-            print("\n=== Step 1: Exploit PS5 (Auto-Detecting elfldr) ===")
-            print(f"On the PS5: set Primary DNS to {host_ip} (Secondary 0.0.0.0), then open Settings -> User's Guide.")
+            ui.section("Step 1 · Exploit PS5")
+            ui.sub(f"Set PS5 Primary DNS to {host_ip} (Secondary 0.0.0.0) and open Settings -> User's Guide")
             ps5_addr, elf_port = _wait_for_elfldr(
                 supervisor, host_ip, host_mask, upstream, ps5_addr, elf_port,
                 shadowmount_port, sony_ouis, args.interactive,
             )
             save_state({"ps5_ip": ps5_addr, "elf_port": elf_port})
 
-            # Established PS5 14.xx protocol order: Kstuff FIRST -> nexHEN -> ShadowMountPlus -> Scan
             if kstuff_path is not None:
-                print("\n=== Step 2: Load Kstuff 14.xx (Kernel FPKG/FSELF Patches) ===")
-                sent, resp, closed = send_elf(kstuff_path, ps5_addr, elf_port, eof_wait=10.0)
-                if resp:
-                    print(resp)
-                print(f"Sent Kstuff ({sent} bytes{', loader closed cleanly' if closed else ''}).")
+                ui.section("Step 2 · Kstuff 14.xx")
+                with ui.spinner(f"Sending {kstuff_path.name} to {ps5_addr}:{elf_port}..."):
+                    sent, resp, closed = send_elf(kstuff_path, ps5_addr, elf_port, eof_wait=10.0)
+                ui.ok(f"Sent {kstuff_path.name} ({sent:,} bytes)", resp if resp else ("loader closed cleanly" if closed else ""))
                 if args.interactive:
-                    input("After Kstuff reports FPKG ready on the PS5, press Enter to continue... ")
+                    ui.prompt("Press Enter after Kstuff reports FPKG ready on the PS5: ")
                 else:
                     if args.kstuff_delay > 0:
-                        print(f"Waiting {args.kstuff_delay}s for Kstuff kernel patches to settle...")
-                        time.sleep(args.kstuff_delay)
-                    if not any(tcp_probe(ps5_addr, elf_port, timeout=2.0) or (time.sleep(1.0) and False) for _ in range(5)):
+                        with ui.spinner(f"Waiting {args.kstuff_delay}s for Kstuff kernel patches to settle..."):
+                            time.sleep(args.kstuff_delay)
+                    alive = False
+                    for _ in range(5):
+                        if tcp_probe(ps5_addr, elf_port, timeout=2.0):
+                            alive = True
+                            break
+                        time.sleep(1.0)
+                    if not alive:
                         raise RuntimeError(f"PS5 elfldr ({ps5_addr}:{elf_port}) stopped responding after Kstuff.")
-                    print(f"PS5 elfldr ({ps5_addr}:{elf_port}) verified responsive after Kstuff.")
+                    ui.ok("Kstuff settled", f"elfldr responsive on {ps5_addr}:{elf_port}")
 
             if nexhen_path is not None:
-                print("\n=== Step 3: Load nexHEN ===")
+                ui.section("Step 3 · nexHEN")
                 nexhen_ports = ports_cfg["nexhen_services"]
                 existing = probe_nexhen_service(ps5_addr, nexhen_ports)
                 if existing:
-                    print(f"nexHEN service already active on {ps5_addr}:{existing}; skipping re-injection.")
+                    ui.skip(f"nexHEN already active on port {existing}", "skipping re-injection")
                 else:
-                    sent, resp, closed = send_elf(nexhen_path, ps5_addr, elf_port, eof_wait=10.0)
-                    if resp:
-                        print(resp)
-                    print(f"Sent nexHEN ({sent} bytes{', loader closed cleanly' if closed else ''}).")
+                    with ui.spinner(f"Sending {nexhen_path.name} to {ps5_addr}:{elf_port}..."):
+                        sent, resp, _ = send_elf(nexhen_path, ps5_addr, elf_port, eof_wait=10.0)
+                    ui.ok(f"Sent {nexhen_path.name} ({sent:,} bytes)", resp)
                     if args.interactive:
                         if shadowmount_path is not None:
-                            input("After nexHEN Toolbox initializes, press Enter to load ShadowMountPlus... ")
+                            ui.prompt("Press Enter after nexHEN Toolbox initializes: ")
                     else:
-                        print(f"Probing nexHEN services ({'/'.join(map(str, nexhen_ports))})...")
                         detected = None
-                        for _ in range(12):
-                            detected = probe_nexhen_service(ps5_addr, nexhen_ports)
-                            if detected:
-                                break
-                            time.sleep(1.0)
+                        with ui.spinner(f"Probing nexHEN services ({'/'.join(map(str, nexhen_ports))})..."):
+                            for _ in range(12):
+                                detected = probe_nexhen_service(ps5_addr, nexhen_ports)
+                                if detected:
+                                    break
+                                time.sleep(1.0)
                         if detected:
-                            print(f"nexHEN verified active (port {detected} open); settling 2s...")
+                            ui.ok(f"nexHEN active on port {detected}")
                             time.sleep(2.0)
                         elif tcp_probe(ps5_addr, elf_port, timeout=2.5):
-                            print("nexHEN network daemons not exposed (or disabled), but PS5 elfldr is healthy; proceeding.")
+                            ui.ok("nexHEN sent", "optional network daemons disabled; elfldr healthy")
                         else:
                             raise RuntimeError(f"PS5 elfldr ({ps5_addr}:{elf_port}) stopped responding after nexHEN.")
 
             if shadowmount_path is not None:
-                print("\n=== Step 4: Load ShadowMountPlus & Auto-Scan Homebrew ===")
+                ui.section("Step 4 · ShadowMountPlus & Scan")
                 sm = ShadowMountClient(ps5_addr, shadowmount_port)
                 if sm.is_ready():
-                    print(f"ShadowMountPlus API already running on {ps5_addr}:{shadowmount_port}; skipping re-injection.")
+                    ui.skip(f"ShadowMountPlus already active on port {shadowmount_port}", "skipping re-injection")
                 else:
-                    sent, resp, _ = send_elf(shadowmount_path, ps5_addr, elf_port, eof_wait=8.0)
-                    if resp:
-                        print(resp)
-                    print(f"Sent ShadowMountPlus ({sent} bytes). Polling API on port {shadowmount_port}...")
-                    for sec in range(1, 31):
-                        if sm.is_ready():
-                            print(f"ShadowMountPlus API ready ({sec}s).")
-                            break
-                        time.sleep(1.0)
+                    with ui.spinner(f"Sending {shadowmount_path.name} to {ps5_addr}:{elf_port}..."):
+                        sent, resp, _ = send_elf(shadowmount_path, ps5_addr, elf_port, eof_wait=8.0)
+                    ui.ok(f"Sent {shadowmount_path.name} ({sent:,} bytes)", resp)
+                    ready = False
+                    with ui.spinner(f"Waiting for ShadowMountPlus API on :{shadowmount_port}..."):
+                        for _ in range(30):
+                            if sm.is_ready():
+                                ready = True
+                                break
+                            time.sleep(1.0)
+                    if ready:
+                        ui.ok(f"ShadowMountPlus API ready on {ps5_addr}:{shadowmount_port}")
                     else:
-                        print(
-                            f"WARNING: ShadowMountPlus API did not answer on {ps5_addr}:{shadowmount_port}. "
-                            f"Open http://{ps5_addr}:{shadowmount_port}/ to scan manually.",
-                            file=sys.stderr,
+                        ui.warn(
+                            f"ShadowMountPlus API did not answer on :{shadowmount_port}",
+                            f"Open http://{ps5_addr}:{shadowmount_port}/ to scan manually",
                         )
-                if sm.is_ready():
-                    print("Triggering ShadowMountPlus library scan (POST /api/v1/scan)...")
-                    try:
-                        res = sm.scan(reset_attempts=False)
-                        print(f"Scan response: {res}")
-                    except Exception as exc:
-                        print(f"WARNING: Scan request failed: {exc}", file=sys.stderr)
 
-        print(f"\nExploit host remains running (DNS {host_ip}:{dns_port}, HTTPS {host_ip}:{https_port}). Press Ctrl-C to stop.")
+                if sm.is_ready():
+                    scan_err = None
+                    scan_res = None
+                    with ui.spinner("Triggering library scan (POST /api/v1/scan)..."):
+                        try:
+                            scan_res = sm.scan(reset_attempts=False)
+                        except Exception as exc:
+                            scan_err = exc
+                    if scan_err is not None:
+                        ui.warn("ShadowMountPlus scan failed", str(scan_err))
+                    else:
+                        deferred = (scan_res or {}).get("scan_deferred")
+                        detail = "scan deferred (game running)" if deferred else "scanning /data/homebrew"
+                        ui.ok("ShadowMountPlus scan triggered", detail)
+
+        ui.section(f"Host active (DNS {host_ip}:{dns_port} · HTTPS {host_ip}:{https_port})")
+        ui.sub("Press Ctrl-C to stop")
         _stream_log_forever(supervisor)
 
     return 0

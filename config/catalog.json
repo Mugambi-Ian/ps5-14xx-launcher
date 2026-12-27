@@ -46,6 +46,7 @@
     { "label": "RecompStore", "repo": "elripalda/RecompStore", "kind": "ps5" },
     { "label": "PS5SX2", "repo": "Swordpdf/PS5SX2", "kind": "ps5" },
     { "label": "RetroArch PS5", "repo": "mihawk-99/PS5_RetroArch", "kind": "ps5" },
+    { "label": "Porpoise", "repo": "elripalda/Porpoise", "kind": "ps5" },
     { "label": "Nightshade", "repo": "Oliv3rmoon/Nightshade", "kind": "ps5" },
     { "label": "KB-RPCS3", "repo": "kamb205/KB-RPCS3", "kind": "ps5" },
     { "label": "PS5SX3", "repo": "Swordpdf/PS5SX3", "kind": "ps5" },

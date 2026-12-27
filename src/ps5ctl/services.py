@@ -18,6 +18,7 @@ import urllib.request
 
 from .net import os_kind, tcp_probe
 from .paths import DOWNLOADS_DIR, HOST_CERT, HOST_JS, HOST_ROOT
+from .ui import ui
 
 
 _SUPERVISOR_JS = r"""
@@ -358,8 +359,7 @@ class PS5UploadClient:
             if not launched:
                 arch = "mac-arm64" if "arm" in platform.machine().lower() else "mac-x64"
                 dmgs = list((DOWNLOADS_DIR / "phantomptr__ps5upload").glob(f"*{arch}*.dmg"))
-                hint = f" (DMG available at {dmgs[0]})" if dmgs else ""
-                print(f"WARNING: PS5Upload.app not installed{hint}. Continuing without PS5Upload.")
+                ui.skip("PS5Upload.app not installed (optional)", str(dmgs[0]) if dmgs else "")
         elif kind == "linux":
             candidates = [Path(shutil.which("ps5upload"))] if shutil.which("ps5upload") else []
             candidates.extend((DOWNLOADS_DIR / "phantomptr__ps5upload").glob("*linux*.AppImage"))
@@ -370,7 +370,7 @@ class PS5UploadClient:
                     launched = True
                     break
             if not launched:
-                print("WARNING: PS5Upload not found on Linux. Continuing without PS5Upload.")
+                ui.skip("PS5Upload not found on Linux (optional)")
         elif kind == "windows":
             candidates = [Path(shutil.which("PS5Upload.exe"))] if shutil.which("PS5Upload.exe") else []
             local_app = os.environ.get("LOCALAPPDATA")
@@ -383,16 +383,20 @@ class PS5UploadClient:
                     launched = True
                     break
             if not launched:
-                print("WARNING: PS5Upload.exe not found. Continuing without PS5Upload.")
+                ui.skip("PS5Upload.exe not found (optional)")
 
         if launched:
-            print(f"Waiting for PS5Upload engine ({self.base})...")
-            for _ in range(15):
-                if self.is_ready():
-                    print("PS5Upload engine is ready.")
-                    return True
-                time.sleep(1.0)
-            print("WARNING: PS5Upload opened, but its engine has not answered yet. Continuing.")
+            ready = False
+            with ui.spinner(f"Waiting for PS5Upload engine ({self.base})..."):
+                for _ in range(15):
+                    if self.is_ready():
+                        ready = True
+                        break
+                    time.sleep(1.0)
+            if ready:
+                ui.ok("PS5Upload engine ready", self.base)
+                return True
+            ui.warn("PS5Upload opened, but engine has not answered yet", "continuing with exploit host")
         return False
 
 

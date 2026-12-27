@@ -9,7 +9,9 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from ps5ctl.commands.dump import resolve_remote_dest
 from ps5ctl.commands.homebrew import matches_kind
+from ps5ctl.commands.install import detect_install_kind
 from ps5ctl.downloads import resolve_cached_payload, sha256_file
 from ps5ctl.elfldr import verify_elf64_x86_64
 from ps5ctl.net import (
@@ -23,6 +25,8 @@ from ps5ctl.net import (
 )
 from ps5ctl.paths import HOST_CERT, HOST_JS, HOST_ROOT, load_catalog
 from ps5ctl.services import HostSupervisor, detect_privilege_cmd, find_node
+from ps5ctl.transfer import format_bytes, normalize_ps5_path
+from ps5ctl.ui import sanitize, truncate
 
 
 class TestCatalogAndPaths(unittest.TestCase):
@@ -30,10 +34,10 @@ class TestCatalogAndPaths(unittest.TestCase):
         cat = load_catalog()
         repos = {item["repo"] for item in cat["homebrew"]}
         self.assertNotIn("Press5elect/OGBox", repos)
-        self.assertNotIn("elripalda/Porpoise", repos)
         self.assertNotIn("Press5elect/PSSwanStation", repos)
+        self.assertIn("elripalda/Porpoise", repos)
         self.assertIn("EchoStretch/kstuff-ng", repos)
-        self.assertEqual(len(cat["homebrew"]), 13)
+        self.assertEqual(len(cat["homebrew"]), 14)
         self.assertEqual(set(cat["payloads"].keys()), {"kstuff", "nexhen", "shadowmount"})
 
     def test_submodule_paths_exist(self) -> None:
@@ -155,6 +159,44 @@ class TestServicesAndSupervisor(unittest.TestCase):
             self.assertFalse(sup.is_alive())
             if sup.log_file:
                 sup.log_file.unlink(missing_ok=True)
+
+
+class TestTerminalUI(unittest.TestCase):
+    def test_sanitize_strips_ansi_and_control_chars(self) -> None:
+        raw = "\x1b[31mhello\x1b[0m\r\x07\x00world\x1b]0;title\x07"
+        self.assertEqual(sanitize(raw), "hello world")
+
+    def test_truncate_clamps_long_lines(self) -> None:
+        out = truncate("a" * 50, 10)
+        self.assertLessEqual(len(out), 10)
+
+
+class TestDumpAndInstall(unittest.TestCase):
+    def test_ps5_path_normalization_and_validation(self) -> None:
+        self.assertEqual(normalize_ps5_path("/data/homebrew/PPSA12345/"), "/data/homebrew/PPSA12345")
+        with self.assertRaises(ValueError):
+            normalize_ps5_path("relative/path")
+        with self.assertRaises(ValueError):
+            normalize_ps5_path("/data/../etc/passwd")
+
+    def test_resolve_remote_dest_smart_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "game.pkg"
+            p.write_bytes(b"\x7fCNT" + b"\x00" * 60)
+            self.assertEqual(resolve_remote_dest(p, "/data/nexHEN/pkgs/"), "/data/nexHEN/pkgs/game.pkg")
+            self.assertEqual(resolve_remote_dest(p, "/data/nexHEN/pkgs/custom.pkg"), "/data/nexHEN/pkgs/custom.pkg")
+
+            tdir = Path(tmp) / "PPSA99999"
+            (tdir / "sce_sys").mkdir(parents=True)
+            (tdir / "eboot.bin").write_bytes(b"x")
+            (tdir / "sce_sys" / "param.json").write_text('{"titleId":"PPSA99999"}', encoding="utf-8")
+            self.assertEqual(resolve_remote_dest(tdir, "/data/homebrew"), "/data/homebrew/PPSA99999")
+            self.assertEqual(detect_install_kind(tdir), "title_dir")
+            self.assertEqual(detect_install_kind(p), "pkg")
+
+    def test_format_bytes(self) -> None:
+        self.assertEqual(format_bytes(512), "512 B")
+        self.assertEqual(format_bytes(2048), "2.0 KB")
 
 
 if __name__ == "__main__":

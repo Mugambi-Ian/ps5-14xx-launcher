@@ -575,7 +575,7 @@ def discover_ps5_candidates(
         score = 0
         reasons: list[str] = []
         rec_port = 9021
-        port_reason = "ElNino elfldr protocol default"
+        port_reason = "elfldr default"
 
         if r["udp_type"]:
             score += 240 if "ps5" in r["udp_type"].lower() else 140

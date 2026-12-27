@@ -14,6 +14,7 @@ import urllib.request
 
 from .elfldr import verify_elf64_x86_64
 from .paths import DOWNLOADS_DIR
+from .ui import ui
 
 
 USER_AGENT = "ps5ctl/1.0"
@@ -189,70 +190,72 @@ def ensure_payload(
     if name == "kstuff":
         target = existing or primary
         if update or existing is None:
-            print(f"Downloading {label} ({spec['repo']})...")
-            try:
-                expected = fetch_remote_sha256(spec.get("sha256_url", ""))
-                download_atomic(spec["url"], primary, expected_sha256=expected or None)
-                if expected:
-                    write_sidecar_sha256(primary, expected)
-                    print(f"Verified {label} SHA-256: {expected}")
-                target = primary
-            except Exception as exc:
-                fallback_url = spec.get("fallback_url")
-                if not fallback_url:
-                    raise
-                print(f"WARNING: Primary Kstuff download failed ({exc}); trying fallback...")
-                download_atomic(fallback_url, primary)
-                target = primary
+            with ui.spinner(f"Downloading {label} ({spec['repo']})..."):
+                try:
+                    expected = fetch_remote_sha256(spec.get("sha256_url", ""))
+                    download_atomic(spec["url"], primary, expected_sha256=expected or None)
+                    if expected:
+                        write_sidecar_sha256(primary, expected)
+                    target = primary
+                except Exception as exc:
+                    fallback_url = spec.get("fallback_url")
+                    if not fallback_url:
+                        raise
+                    ui.warn("Primary Kstuff download failed — trying fallback", str(exc))
+                    download_atomic(fallback_url, primary)
+                    target = primary
+            ui.ok(f"Ready: {label}", target.name)
 
     elif name == "nexhen":
         target = existing or primary
         if update or existing is None:
-            print(f"Downloading latest {label} PS5 payload...")
-            download_atomic(spec["url"], primary)
-            digest = sha256_file(primary)
-            write_sidecar_sha256(primary, digest)
-            print(f"Cached {primary.name} (SHA-256: {digest})")
-            target = primary
+            with ui.spinner(f"Downloading latest {label}..."):
+                download_atomic(spec["url"], primary)
+                digest = sha256_file(primary)
+                write_sidecar_sha256(primary, digest)
+                target = primary
+            ui.ok(f"Cached {primary.name}", f"sha256 {digest[:16]}…")
         else:
             sidecar = read_sidecar_sha256(target)
             if sidecar:
                 actual = sha256_file(target)
                 if actual != sidecar:
-                    msg = f"Cached {label} checksum changed (expected {sidecar}, got {actual})"
+                    msg = f"Cached {label} checksum changed (expected {sidecar[:12]}…, got {actual[:12]}…)"
                     if strict:
                         raise IOError(msg)
-                    print(f"WARNING: {msg}")
+                    ui.warn(msg)
 
     elif name == "shadowmount":
         target = existing or primary
         pinned_sha = spec["pinned_sha256"].lower()
         if update:
-            print(f"Downloading latest {label} payload...")
-            download_atomic(spec["latest_url"], primary)
-            digest = sha256_file(primary)
-            write_sidecar_sha256(primary, digest)
-            print(f"Downloaded {primary.name} (SHA-256: {digest})")
-            target = primary
+            with ui.spinner(f"Downloading latest {label}..."):
+                download_atomic(spec["latest_url"], primary)
+                digest = sha256_file(primary)
+                write_sidecar_sha256(primary, digest)
+                target = primary
+            ui.ok(f"Downloaded {primary.name}", f"sha256 {digest[:16]}…")
         elif existing is None:
-            print(f"Downloading pinned {label} ({spec['pinned_tag']})...")
-            download_atomic(spec["pinned_url"], primary, expected_sha256=pinned_sha)
-            print(f"Verified {label} {spec['pinned_tag']} SHA-256.")
-            target = primary
+            with ui.spinner(f"Downloading pinned {label} ({spec['pinned_tag']})..."):
+                download_atomic(spec["pinned_url"], primary, expected_sha256=pinned_sha)
+                target = primary
+            ui.ok(f"Verified {label} {spec['pinned_tag']}")
         else:
             actual = sha256_file(target)
             sidecar = read_sidecar_sha256(target)
             if actual != pinned_sha and (not sidecar or actual != sidecar):
-                print(f"WARNING: Local {label} checksum differs from pinned {spec['pinned_tag']}.")
-                print(f"  Expected ({spec['pinned_tag']}): {pinned_sha}")
-                print(f"  Actual   (local):       {actual}")
+                ui.warn(
+                    f"Local {label} checksum differs from pinned {spec['pinned_tag']}",
+                    f"expected {pinned_sha[:16]}… · actual {actual[:16]}…",
+                )
                 if strict:
                     raise IOError(f"Refusing unverified {label} under --strict-checksums.")
-                choice = input(
-                    f"{label} mismatch: [r]e-download pinned {spec['pinned_tag']}, [u]se local ELF, or [a]bort? [r/u/a] "
-                ).strip().lower()
+                choice = ui.prompt(
+                    f"[r]e-download pinned {spec['pinned_tag']}, [u]se local ELF, or [a]bort? [r/u/a] "
+                ).lower()
                 if choice == "r":
-                    download_atomic(spec["pinned_url"], primary, expected_sha256=pinned_sha)
+                    with ui.spinner(f"Downloading pinned {label} ({spec['pinned_tag']})..."):
+                        download_atomic(spec["pinned_url"], primary, expected_sha256=pinned_sha)
                     target = primary
                 elif choice != "u":
                     raise IOError(f"Aborted due to {label} checksum mismatch.")

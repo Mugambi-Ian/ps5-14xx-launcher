@@ -9,6 +9,7 @@ from ..downloads import ensure_payload, resolve_cached_payload, sha256_file
 from ..elfldr import send_elf, verify_elf64_x86_64
 from ..net import detect_default_route, discover_ps5_candidates, is_valid_ipv4, is_valid_port, rank_host_ips
 from ..paths import load_catalog, load_state, save_state
+from ..ui import ui
 
 
 def _resolve_target(args: argparse.Namespace, catalog: dict) -> tuple[str, int]:
@@ -20,9 +21,10 @@ def _resolve_target(args: argparse.Namespace, catalog: dict) -> tuple[str, int]:
         route = detect_default_route()
         host_ips = rank_host_ips(route)
         if host_ips:
-            cands = discover_ps5_candidates(
-                host_ips[0].ip, host_ips[0].netmask, route.gateway, set(catalog["sony_ouis"])
-            )
+            with ui.spinner("Discovering PS5 on LAN..."):
+                cands = discover_ps5_candidates(
+                    host_ips[0].ip, host_ips[0].netmask, route.gateway, set(catalog["sony_ouis"])
+                )
             if cands and cands[0].score >= 35:
                 ps5_ip = cands[0].ip
                 if not args.elf_port:
@@ -39,27 +41,33 @@ def run_payload(args: argparse.Namespace) -> int:
     catalog = load_catalog()
 
     if args.payload_action == "list":
+        ui.header("ps5ctl payload list")
+        rows = []
         for name, spec in catalog["payloads"].items():
             cached = resolve_cached_payload(name, catalog)
             if cached:
                 ok, _ = verify_elf64_x86_64(cached)
-                status = f"cached ({'valid ELF64' if ok else 'INVALID'}, sha256={sha256_file(cached)[:12]}...)"
+                status = f"{'valid' if ok else 'INVALID'} · {sha256_file(cached)[:12]}…"
             else:
                 status = "not downloaded"
-            print(f"{name:12s}  {spec['label']:18s}  {spec['repo']:26s}  {status}")
+            rows.append([name, spec["label"], spec["repo"], status])
+        ui.table(["NAME", "LABEL", "REPO", "STATUS"], rows)
         return 0
 
     if args.payload_action == "verify":
+        ui.header("ps5ctl payload verify")
         errors = 0
         for name in catalog["payloads"]:
             cached = resolve_cached_payload(name, catalog)
             if not cached:
-                print(f"MISSING {name}")
+                ui.skip(f"{name}", "not cached")
                 continue
             ok, detail = verify_elf64_x86_64(cached)
             digest = sha256_file(cached)
-            print(f"{'OK' if ok else 'FAIL':7s} {name:12s}  {cached.name:22s}  {detail}  sha256={digest}")
-            if not ok:
+            if ok:
+                ui.ok(f"{name} ({cached.name})", f"{detail} · sha256 {digest}")
+            else:
+                ui.err(f"{name} ({cached.name})", detail)
                 errors += 1
         return 1 if errors else 0
 
@@ -75,14 +83,15 @@ def run_payload(args: argparse.Namespace) -> int:
 
         ps5_ip, elf_port = _resolve_target(args, catalog)
         if args.dry_run:
-            print(f"Dry run: would send {elf_path} to {ps5_ip}:{elf_port}")
+            ui.ok(f"Dry run: {elf_path.name} -> {ps5_ip}:{elf_port}")
             return 0
 
-        print(f"Sending {elf_path.name} to {ps5_ip}:{elf_port}...")
-        sent, resp, closed = send_elf(elf_path, ps5_ip, elf_port, eof_wait=8.0)
-        if resp:
-            print(resp)
-        print(f"Transfer complete ({sent} bytes{', loader closed cleanly' if closed else ''}).")
+        with ui.spinner(f"Sending {elf_path.name} to {ps5_ip}:{elf_port}..."):
+            sent, resp, closed = send_elf(elf_path, ps5_ip, elf_port, eof_wait=8.0)
+        ui.ok(
+            f"Sent {elf_path.name} ({sent:,} bytes) to {ps5_ip}:{elf_port}",
+            resp if resp else ("loader closed cleanly" if closed else ""),
+        )
         save_state({"ps5_ip": ps5_ip, "elf_port": elf_port})
         return 0
 

@@ -8,9 +8,12 @@ import sys
 
 from . import __version__
 from .commands.doctor import run_doctor
-from .commands.host import run_host
+from .commands.dump import run_dump
 from .commands.homebrew import run_homebrew
+from .commands.host import run_host
+from .commands.install import run_install
 from .commands.payload import run_payload
+from .ui import ui
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -81,6 +84,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_hb_sync.add_argument("--download-only", action="store_true", help="Stage downloads without deploying to PS5")
     p_hb_sync.set_defaults(func=run_homebrew)
 
+    # ps5ctl dump
+    p_dump = sub.add_parser("dump", help="Upload a local file or directory to a PS5 destination path")
+    p_dump.add_argument("source", help="Local file or directory to upload")
+    p_dump.add_argument("dest", help="Absolute destination path on PS5 (e.g. /data/homebrew/PPSA12345 or /data/nexHEN/pkgs/)")
+    p_dump.add_argument("--ps5-ip", default=None, help="PS5 LAN IPv4 (default: inferred/saved)")
+    p_dump.add_argument("--ftp-port", type=int, default=2121, help="PS5 FTP port (default: 2121)")
+    p_dump.add_argument("--shadowmount-port", type=int, default=10101, help="ShadowMountPlus port (default: 10101)")
+    p_dump.add_argument("--engine-url", default=os.environ.get("PS5UPLOAD_ENGINE_URL", "http://127.0.0.1:19113"))
+    p_dump.add_argument("--via", choices=("auto", "ps5upload", "ftp"), default="auto", help="Transfer backend (default: auto)")
+    p_dump.add_argument("--scan", action="store_true", help="Trigger ShadowMountPlus library scan after upload")
+    p_dump.add_argument("--no-scan", action="store_true", help="Do not auto-scan even when uploading a title folder to /data/homebrew/")
+    p_dump.add_argument("--dry-run", action="store_true", help="Preview resolved source, destination, and PS5 target without uploading")
+    p_dump.set_defaults(func=run_dump)
+
+    # ps5ctl install
+    p_inst = sub.add_parser("install", help="Install a local .pkg, .zip, PS5 title folder, or .elf payload")
+    p_inst.add_argument("path", help="Path to local .pkg, .zip, PPSA* title folder, or .elf file")
+    p_inst.add_argument("--ps5-ip", default=None, help="PS5 LAN IPv4 (default: inferred/saved)")
+    p_inst.add_argument("--elf-port", type=int, default=9021, help="PS5 elfldr port for .elf files (default: 9021)")
+    p_inst.add_argument("--ftp-port", type=int, default=2121, help="PS5 FTP port for fallback uploads (default: 2121)")
+    p_inst.add_argument("--shadowmount-port", type=int, default=10101, help="ShadowMountPlus port (default: 10101)")
+    p_inst.add_argument("--engine-url", default=os.environ.get("PS5UPLOAD_ENGINE_URL", "http://127.0.0.1:19113"))
+    p_inst.add_argument("--via", choices=("auto", "ps5upload", "ftp"), default="auto", help="Transfer backend (default: auto)")
+    p_inst.add_argument("--no-scan", action="store_true", help="Skip ShadowMountPlus scan after folder/zip upload")
+    p_inst.add_argument("--dry-run", action="store_true", help="Preview install plan without sending to PS5")
+    p_inst.set_defaults(func=run_install)
+
     # ps5ctl doctor
     p_doc = sub.add_parser("doctor", help="Check Node.js, host IP/ports, PS5 LAN discovery, and cached payloads")
     p_doc.add_argument("--ps5-ip", default=os.environ.get("PS5_ADDR"), help="Explicit PS5 IPv4 to probe")
@@ -96,11 +126,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except KeyboardInterrupt:
-        print("\nInterrupted.", file=sys.stderr)
+        ui.blank()
+        ui.skip("Interrupted")
         return 130
     except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        ui.err(str(exc))
         return 2
     except Exception as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        ui.err(str(exc))
         return 1

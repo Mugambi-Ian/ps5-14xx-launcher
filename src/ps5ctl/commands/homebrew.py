@@ -4,15 +4,12 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import json
 import os
 from pathlib import Path
 import platform
 import shutil
-import sys
 import time
 from typing import Any
-import urllib.error
 from zipfile import BadZipFile, ZipFile
 
 from ..downloads import download_atomic, get_json, sha256_file
@@ -20,6 +17,7 @@ from ..elfldr import send_elf
 from ..net import detect_default_route, discover_ps5_candidates, rank_host_ips
 from ..paths import DOWNLOADS_DIR, HOST_ROOT, load_catalog, load_state
 from ..services import PS5UploadClient, ShadowMountClient
+from ..ui import ui
 
 
 PS5_ASSET_SUFFIXES = (
@@ -58,7 +56,7 @@ def _assets_for(label: str, repo: str, kind: str) -> list[dict[str, Any]]:
     release = get_json(f"https://api.github.com/repos/{repo}/releases/latest")
     wanted = [a for a in release.get("assets", []) if matches_kind(a["name"], kind)]
     if not wanted:
-        print(f"SKIP {label}: latest release has no matching asset for this platform")
+        ui.skip(f"{label}", "no matching release asset for this platform")
     return wanted
 
 
@@ -66,17 +64,14 @@ def _cached_assets(label: str, repo: str, kind: str) -> list[dict[str, Any]]:
     folder = DOWNLOADS_DIR / repo.replace("/", "__")
     if not folder.is_dir():
         return []
-    result = [
+    return [
         {"name": p.name, "size": p.stat().st_size, "browser_download_url": ""}
         for p in folder.iterdir()
         if p.is_file() and not p.name.endswith(".part") and matches_kind(p.name, kind)
     ]
-    if result:
-        print(f"CACHE {label}: using {len(result)} cached release file(s)")
-    return result
 
 
-def _download_one(label: str, repo: str, asset: dict[str, Any]) -> Path:
+def _download_one(label: str, repo: str, asset: dict[str, Any]) -> tuple[Path, bool]:
     folder = DOWNLOADS_DIR / repo.replace("/", "__")
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / asset["name"]
@@ -87,8 +82,7 @@ def _download_one(label: str, repo: str, asset: dict[str, Any]) -> Path:
         if expected_sha and sha256_file(target) != expected_sha:
             target.unlink(missing_ok=True)
         else:
-            print(f"HAVE {label}: {target.relative_to(HOST_ROOT)}")
-            return target
+            return target, False
 
     download_atomic(
         asset.get("browser_download_url", ""),
@@ -97,8 +91,7 @@ def _download_one(label: str, repo: str, asset: dict[str, Any]) -> Path:
         expected_sha256=expected_sha,
         resume=True,
     )
-    print(f"DOWNLOADED {label}: {target.relative_to(HOST_ROOT)}")
-    return target
+    return target, True
 
 
 def _title_prefixes(zip_path: Path) -> list[tuple[str, str]]:
@@ -147,7 +140,7 @@ def _extract_title_folder(zip_path: Path, prefix: str, title_id: str, label: str
 
 def _resolve_ps5_ip(cli_ip: str | None, catalog: dict[str, Any]) -> tuple[str, str]:
     if cli_ip:
-        return cli_ip, "provided via --ps5-ip"
+        return cli_ip, "CLI"
     if os.environ.get("PS5_ADDR"):
         return os.environ["PS5_ADDR"].strip(), "PS5_ADDR env"
     state = load_state()
@@ -155,11 +148,14 @@ def _resolve_ps5_ip(cli_ip: str | None, catalog: dict[str, Any]) -> tuple[str, s
     host_ips = rank_host_ips(route)
     if host_ips:
         cands = discover_ps5_candidates(
-            host_ips[0].ip, host_ips[0].netmask, route.gateway, set(catalog["sony_ouis"]),
+            host_ips[0].ip,
+            host_ips[0].netmask,
+            route.gateway,
+            set(catalog["sony_ouis"]),
             last_ps5_ip=str(state.get("ps5_ip", "")),
         )
         if cands and cands[0].score >= 35:
-            return cands[0].ip, f"inferred ({cands[0].reason})"
+            return cands[0].ip, cands[0].reason
     if state.get("ps5_ip"):
         return str(state["ps5_ip"]), "last session"
     return "192.168.8.36", "fallback default"
@@ -170,90 +166,106 @@ def run_homebrew(args: argparse.Namespace) -> int:
     projects: list[dict[str, str]] = catalog["homebrew"]
 
     if args.homebrew_action == "list":
-        for item in projects:
-            print(f"{item['label']:24s}  {item['repo']:34s}  ({item['kind']})")
+        ui.header("ps5ctl homebrew list", f"{len(projects)} configured projects")
+        rows = [[p["label"], p["repo"], p["kind"]] for p in projects]
+        ui.table(["LABEL", "REPOSITORY", "KIND"], rows)
         return 0
 
     workers = max(1, args.workers)
     ps5_addr, ps5_reason = _resolve_ps5_ip(args.ps5_ip, catalog)
     upload = PS5UploadClient(args.engine_url)
 
+    ui.header("ps5ctl homebrew sync", f"{len(projects)} projects · {workers} workers")
+
     engine_ready = False
     if args.download_only:
-        print(f"Download-only mode (target PS5: {ps5_addr} [{ps5_reason}]).")
+        ui.skip("Download-only mode", f"target PS5 {ps5_addr} ({ps5_reason})")
     else:
         try:
             ver = upload.version()
             engine_ready = True
-            print(f"PS5Upload engine ready ({ver.get('version', 'unknown')}); target PS5 {ps5_addr} ({ps5_reason})")
+            ui.ok(f"PS5Upload engine ready ({ver.get('version', 'unknown')})", f"target PS5 {ps5_addr} ({ps5_reason})")
         except Exception as exc:
-            print(f"PS5Upload engine unreachable ({exc}). Staging releases locally without deploying.")
+            ui.warn("PS5Upload engine unreachable — staging locally", str(exc))
 
     DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"Staging {len(projects)} projects under {DOWNLOADS_DIR} ({workers} parallel workers)")
     errors = 0
     assets_to_dl: list[tuple[str, str, str, dict[str, Any]]] = []
 
+    ui.section("Resolving & Downloading Releases")
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        rel_jobs = {
-            pool.submit(_assets_for, p["label"], p["repo"], p["kind"]): p
-            for p in projects
-        }
-        for fut in as_completed(rel_jobs):
-            p = rel_jobs[fut]
-            try:
-                for asset in fut.result():
-                    assets_to_dl.append((p["label"], p["repo"], p["kind"], asset))
-            except Exception as exc:
-                cached = _cached_assets(p["label"], p["repo"], p["kind"])
-                if cached:
-                    print(f"WARN {p['label']}: release lookup failed ({exc}); using cached files")
-                    for asset in cached:
+        with ui.spinner(f"Querying {len(projects)} GitHub releases...") as sp:
+            rel_jobs = {
+                pool.submit(_assets_for, p["label"], p["repo"], p["kind"]): p
+                for p in projects
+            }
+            done_rel = 0
+            for fut in as_completed(rel_jobs):
+                p = rel_jobs[fut]
+                done_rel += 1
+                sp.update(f"Querying GitHub releases ({done_rel}/{len(projects)})...")
+                try:
+                    for asset in fut.result():
                         assets_to_dl.append((p["label"], p["repo"], p["kind"], asset))
-                else:
-                    errors += 1
-                    print(f"SKIP {p['label']}: {exc}", file=sys.stderr)
+                except Exception as exc:
+                    cached = _cached_assets(p["label"], p["repo"], p["kind"])
+                    if cached:
+                        ui.warn(f"{p['label']} release lookup failed — using {len(cached)} cached file(s)", str(exc))
+                        for asset in cached:
+                            assets_to_dl.append((p["label"], p["repo"], p["kind"], asset))
+                    else:
+                        errors += 1
+                        ui.err(f"{p['label']} lookup failed", str(exc))
 
-        dl_jobs = {
-            pool.submit(_download_one, label, repo, asset): (label, repo, kind, asset)
-            for label, repo, kind, asset in assets_to_dl
-        }
         downloaded: list[tuple[str, str, str, Path]] = []
-        for fut in as_completed(dl_jobs):
-            label, repo, kind, asset = dl_jobs[fut]
-            try:
-                downloaded.append((label, repo, kind, fut.result()))
-            except Exception as exc:
-                errors += 1
-                print(f"DOWNLOAD FAILED {label} ({asset['name']}): {exc}", file=sys.stderr)
+        with ui.spinner(f"Downloading {len(assets_to_dl)} release asset(s)...") as sp:
+            dl_jobs = {
+                pool.submit(_download_one, label, repo, asset): (label, repo, kind, asset)
+                for label, repo, kind, asset in assets_to_dl
+            }
+            done_dl = 0
+            for fut in as_completed(dl_jobs):
+                label, repo, kind, asset = dl_jobs[fut]
+                done_dl += 1
+                sp.update(f"Downloading assets ({done_dl}/{len(assets_to_dl)})...")
+                try:
+                    path, was_new = fut.result()
+                    downloaded.append((label, repo, kind, path))
+                    if was_new:
+                        ui.ok(f"Downloaded {label}", path.name)
+                    else:
+                        ui.skip(f"Cached {label}", path.name)
+                except Exception as exc:
+                    errors += 1
+                    ui.err(f"Download failed: {label} ({asset['name']})", str(exc))
 
     app_candidates = []
     shadowmount_elf: Path | None = None
     installed_any = False
 
+    ui.section("Deploying Packages & Title Folders")
     for label, _repo, kind, path in downloaded:
         suffix = path.suffix.lower()
         if kind == "ps5" and suffix == ".pkg":
             if engine_ready:
                 try:
-                    print(f"INSTALL {label}: {path.name}")
-                    res = upload.install_pkg(ps5_addr, path)
-                    print(f"INSTALL RESULT {label}: {json.dumps(res, ensure_ascii=False)}")
+                    with ui.spinner(f"Installing PKG {label} ({path.name})..."):
+                        upload.install_pkg(ps5_addr, path)
+                    ui.ok(f"Installed {label}", path.name)
                     installed_any = True
                 except Exception as exc:
                     errors += 1
-                    print(f"INSTALL FAILED {label}: {exc}", file=sys.stderr)
+                    ui.err(f"Install failed: {label}", str(exc))
             else:
-                print(f"STAGED {label}: {path.name}")
+                ui.skip(f"Staged PKG {label}", path.name)
         elif kind == "ps5" and suffix == ".zip":
             try:
                 for title_id, prefix in _title_prefixes(path):
                     app_candidates.append(("-fast" not in path.name.lower(), label, path, title_id, prefix))
             except (OSError, ValueError, BadZipFile) as exc:
                 errors += 1
-                print(f"ARCHIVE SCAN FAILED {label} ({path.name}): {exc}", file=sys.stderr)
+                ui.err(f"Corrupt archive: {label} ({path.name})", str(exc))
         elif suffix in {".elf", ".self", ".bin"}:
-            print(f"STAGED {label}: {path.name}")
             if label == "ShadowMountPlus" and suffix == ".elf":
                 shadowmount_elf = path
 
@@ -265,34 +277,43 @@ def run_homebrew(args: argparse.Namespace) -> int:
     uploaded_any = False
     for title_id, (label, archive_path, prefix) in chosen_apps.items():
         try:
-            folder = _extract_title_folder(archive_path, prefix, title_id, label)
-            print(f"APP FOLDER {label}: {title_id} ({folder.relative_to(HOST_ROOT)})")
+            with ui.spinner(f"Extracting {label} ({title_id})..."):
+                folder = _extract_title_folder(archive_path, prefix, title_id, label)
             if engine_ready:
-                print(f"UPLOAD {label}: {title_id} -> /data/homebrew/{title_id}")
-                upload.upload_dir(ps5_addr, folder, f"/data/homebrew/{title_id}")
-                print(f"UPLOADED {label}: {title_id}")
+                with ui.spinner(f"Uploading {label} ({title_id}) -> /data/homebrew/{title_id}..."):
+                    upload.upload_dir(ps5_addr, folder, f"/data/homebrew/{title_id}")
+                ui.ok(f"Uploaded {label} ({title_id})", f"/data/homebrew/{title_id}")
                 uploaded_any = True
+            else:
+                ui.skip(f"Staged {label} ({title_id})", str(folder.relative_to(HOST_ROOT)))
         except Exception as exc:
             errors += 1
-            print(f"APP UPLOAD FAILED {label} ({title_id}): {exc}", file=sys.stderr)
+            ui.err(f"Deploy failed: {label} ({title_id})", str(exc))
 
     if uploaded_any:
         sm = ShadowMountClient(ps5_addr, args.shadowmount_port)
         if not sm.is_ready() and shadowmount_elf and shadowmount_elf.is_file():
             try:
-                send_elf(shadowmount_elf, ps5_addr, args.elf_port)
-                for _ in range(25):
-                    time.sleep(1.0)
-                    if sm.is_ready():
-                        break
+                with ui.spinner("Starting ShadowMountPlus payload..."):
+                    send_elf(shadowmount_elf, ps5_addr, args.elf_port)
+                    for _ in range(25):
+                        time.sleep(1.0)
+                        if sm.is_ready():
+                            break
             except Exception as exc:
-                print(f"WARNING: Could not launch ShadowMountPlus: {exc}", file=sys.stderr)
+                ui.warn("Could not start ShadowMountPlus", str(exc))
         if sm.is_ready():
             try:
-                print(f"ShadowMountPlus scan started: {json.dumps(sm.scan(), ensure_ascii=False)}")
+                sm.scan()
+                ui.ok("ShadowMountPlus scan started", f"http://{ps5_addr}:{args.shadowmount_port}/")
             except Exception as exc:
-                print(f"WARNING: ShadowMountPlus scan failed: {exc}", file=sys.stderr)
+                ui.warn("ShadowMountPlus scan failed", str(exc))
 
-    if not uploaded_any and not installed_any:
-        print("Staged releases locally (no packages installed or folders uploaded in this run).")
+    ui.blank()
+    if errors:
+        ui.warn(f"Sync finished with {errors} error(s)")
+    elif uploaded_any or installed_any:
+        ui.ok("Homebrew sync complete")
+    else:
+        ui.ok("Releases staged locally", "open PS5Upload and re-run to deploy")
     return 1 if errors else 0
