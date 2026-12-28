@@ -9,11 +9,13 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from ps5ctl.cli import build_parser
+from ps5ctl.commands.autoloader import build_autoload_txt, build_nanodns_ini
 from ps5ctl.commands.dump import resolve_remote_dest
 from ps5ctl.commands.homebrew import matches_kind
 from ps5ctl.commands.install import detect_install_kind
 from ps5ctl.downloads import resolve_cached_payload, sha256_file
-from ps5ctl.elfldr import verify_elf64_x86_64
+from ps5ctl.elfldr import send_elf, verify_elf64_x86_64
 from ps5ctl.net import (
     DefaultRoute,
     HostInterface,
@@ -36,9 +38,13 @@ class TestCatalogAndPaths(unittest.TestCase):
         self.assertNotIn("Press5elect/OGBox", repos)
         self.assertNotIn("Press5elect/PSSwanStation", repos)
         self.assertIn("elripalda/Porpoise", repos)
+        self.assertIn("Sp9nky/unofficial-stremio-ps5-port", repos)
         self.assertIn("EchoStretch/kstuff-ng", repos)
-        self.assertEqual(len(cat["homebrew"]), 14)
-        self.assertEqual(set(cat["payloads"].keys()), {"kstuff", "nexhen", "shadowmount"})
+        self.assertEqual(len(cat["homebrew"]), 15)
+        self.assertEqual(
+            set(cat["payloads"].keys()),
+            {"nanodns", "kstuff", "nexhen", "shadowmount", "autoloader"},
+        )
 
     def test_submodule_paths_exist(self) -> None:
         self.assertTrue(HOST_ROOT.is_dir())
@@ -110,6 +116,14 @@ class TestHomebrewAndElfValidation(unittest.TestCase):
 
     def test_elf64_validation(self) -> None:
         cat = load_catalog()
+        nd = resolve_cached_payload("nanodns", cat)
+        if nd is not None:
+            ok, _ = verify_elf64_x86_64(nd)
+            self.assertTrue(ok)
+        al = resolve_cached_payload("autoloader", cat)
+        if al is not None:
+            ok, _ = verify_elf64_x86_64(al)
+            self.assertTrue(ok)
         sm = resolve_cached_payload("shadowmount", cat)
         if sm is not None:
             ok, _ = verify_elf64_x86_64(sm)
@@ -159,6 +173,25 @@ class TestServicesAndSupervisor(unittest.TestCase):
             self.assertFalse(sup.is_alive())
             if sup.log_file:
                 sup.log_file.unlink(missing_ok=True)
+
+            # Also verify the detached launcher path used under sudo/doas (via `env` as a no-op wrapper).
+            sup_detached = HostSupervisor(
+                node_bin=node_bin,
+                ip="127.0.0.1",
+                upstream="1.1.1.1",
+                dns_port=5353,
+                https_port=8443,
+                priv_cmd="env",
+                host_js=dummy_js,
+                host_root=Path(tmp),
+                host_cert=dummy_cert,
+            )
+            with sup_detached:
+                self.assertTrue(sup_detached.is_alive())
+                self.assertTrue(sup_detached._detached)
+            self.assertFalse(sup_detached.is_alive())
+            if sup_detached.log_file:
+                sup_detached.log_file.unlink(missing_ok=True)
 
 
 class TestTerminalUI(unittest.TestCase):
@@ -236,6 +269,53 @@ class TestDumpAndInstall(unittest.TestCase):
         self.assertIn("50%", status)
         self.assertIn("MB/s", status)
         self.assertIn("ETA 2s", status)
+
+
+class TestElNinoAutoloader(unittest.TestCase):
+    def test_build_autoload_txt_full_stack_and_nanodns_only(self) -> None:
+        full = build_autoload_txt(
+            [
+                ("nanodns.elf", 1000),
+                ("kstuff-14xx.elf", 7000),
+                ("nexHEN-PS5.elf", 5000),
+                ("shadowmountplus.elf", 5000),  # trailing delay must be omitted
+            ]
+        )
+        lines = [l for l in full.splitlines() if l and not l.startswith("#")]
+        self.assertEqual(
+            lines,
+            [
+                "nanodns.elf",
+                "!1000",
+                "kstuff-14xx.elf",
+                "!7000",
+                "nexHEN-PS5.elf",
+                "!5000",
+                "shadowmountplus.elf",
+            ],
+        )
+
+        only = build_autoload_txt([("nanodns.elf", 1000)])
+        self.assertEqual([l for l in only.splitlines() if l and not l.startswith("#")], ["nanodns.elf"])
+
+    def test_build_nanodns_ini_has_gateway_first_and_blocks_sony(self) -> None:
+        ini = build_nanodns_ini()
+        self.assertIn("bind=127.0.0.1", ini)
+        self.assertIn("server=gateway\nserver=1.1.1.1", ini)
+        self.assertIn("*.playstation.net=0.0.0.0", ini)
+        self.assertNotIn("gst.prod.dl.playstation.net", ini)
+
+    def test_cli_parses_host_and_autoloader_flags(self) -> None:
+        parser = build_parser()
+        host_args = parser.parse_args(["host", "--skip-autoloader", "--reinstall-autoloader", "--ftp-port", "2121"])
+        self.assertTrue(host_args.skip_autoloader)
+        self.assertTrue(host_args.reinstall_autoloader)
+        self.assertEqual(host_args.ftp_port, 2121)
+
+        auto_args = parser.parse_args(["autoloader", "--nanodns-only", "--reinstall", "--dry-run"])
+        self.assertTrue(auto_args.nanodns_only)
+        self.assertTrue(auto_args.reinstall)
+        self.assertTrue(auto_args.dry_run)
 
 
 if __name__ == "__main__":

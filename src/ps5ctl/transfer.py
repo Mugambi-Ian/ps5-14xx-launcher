@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ftplib
+import io
 import json
 import os
 from pathlib import Path
@@ -276,6 +277,39 @@ def _stor_binary_tuned(
                 if on_chunk:
                     on_chunk(len(buf))
     ftp.voidresp()
+
+
+def open_ftp(host: str, port: int = 2121) -> ftplib.FTP:
+    """Open an anonymous tuned FTP connection to the PS5."""
+    return _open_tuned_ftp(host, port)
+
+
+def ftp_file_size(ftp: ftplib.FTP, remote_file: str) -> int | None:
+    """Return remote file byte size over FTP, or None if missing/unavailable."""
+    norm = normalize_ps5_path(remote_file)
+    try:
+        ftp.voidcmd("TYPE I")
+        size = ftp.size(norm)
+        return int(size) if size is not None else None
+    except ftplib.all_errors:
+        return None
+
+
+def ftp_upload_bytes(ftp: ftplib.FTP, remote_file: str, data: bytes) -> None:
+    """Upload raw bytes to a remote PS5 path over an existing FTP session."""
+    norm = normalize_ps5_path(remote_file)
+    parent = norm.rsplit("/", 1)[0] or "/"
+    _ftp_ensure_dir(ftp, parent, set())
+    ftp.storbinary(f"STOR {norm}", io.BytesIO(data))
+
+
+def ftp_upload_local_file(ftp: ftplib.FTP, local_file: Path, remote_file: str) -> int:
+    """Upload a local file to a remote PS5 path over an existing FTP session."""
+    norm = normalize_ps5_path(remote_file)
+    parent = norm.rsplit("/", 1)[0] or "/"
+    _ftp_ensure_dir(ftp, parent, set())
+    _stor_binary_tuned(ftp, norm, local_file)
+    return local_file.stat().st_size
 
 
 def upload_file_ftp(

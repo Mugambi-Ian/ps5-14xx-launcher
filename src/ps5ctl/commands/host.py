@@ -10,6 +10,7 @@ from typing import Any
 
 from ..downloads import ensure_payload
 from ..elfldr import send_elf
+from .autoloader import build_default_payload_plan, setup_elnino_autoloader
 from ..net import (
     check_host_port,
     detect_default_route,
@@ -113,7 +114,7 @@ def _wait_for_elfldr(
     sony_ouis: set[str],
     interactive: bool,
     poll_secs: float = 2.0,
-    settle_secs: float = 4.0,
+    settle_secs: float = 6.0,
 ) -> tuple[str, int]:
     if interactive:
         ui.prompt("Press Enter once the PS5 exploit finishes and elfldr is ready: ")
@@ -318,6 +319,14 @@ def run_host(args: argparse.Namespace) -> int:
         ui.ok(f"Host listening on DNS {host_ip}:{dns_port} and HTTPS {host_ip}:{https_port}")
 
         if not args.host_only:
+            nanodns_path = (
+                ensure_payload(
+                    "nanodns", catalog, update=args.update_payloads, strict=args.strict_checksums,
+                    custom_path=Path(args.nanodns) if args.nanodns else None,
+                )
+                if not args.skip_nanodns
+                else None
+            )
             kstuff_path = (
                 ensure_payload(
                     "kstuff", catalog, update=args.update_payloads, strict=args.strict_checksums,
@@ -342,6 +351,14 @@ def run_host(args: argparse.Namespace) -> int:
                 if not args.skip_shadowmount
                 else None
             )
+            autoloader_path = (
+                ensure_payload(
+                    "autoloader", catalog, update=args.update_payloads, strict=args.strict_checksums,
+                    custom_path=Path(args.autoloader) if args.autoloader else None,
+                )
+                if not args.skip_autoloader
+                else None
+            )
 
             ui.section("Step 1 · Exploit PS5")
             ui.sub(f"Set PS5 Primary DNS to {host_ip} (Secondary 0.0.0.0) and open Settings -> User's Guide")
@@ -351,8 +368,16 @@ def run_host(args: argparse.Namespace) -> int:
             )
             save_state({"ps5_ip": ps5_addr, "elf_port": elf_port})
 
+            if nanodns_path is not None:
+                ui.section("Step 2 · nanoDNS")
+                with ui.spinner(f"Sending {nanodns_path.name} to {ps5_addr}:{elf_port}..."):
+                    sent, resp, closed = send_elf(nanodns_path, ps5_addr, elf_port, eof_wait=2.5)
+                ui.ok(f"Sent {nanodns_path.name} ({sent:,} bytes)", resp if resp else ("loader closed cleanly" if closed else ""))
+                if not args.interactive:
+                    time.sleep(1.5)
+
             if kstuff_path is not None:
-                ui.section("Step 2 · Kstuff 14.xx")
+                ui.section("Step 3 · Kstuff 14.xx")
                 with ui.spinner(f"Sending {kstuff_path.name} to {ps5_addr}:{elf_port}..."):
                     sent, resp, closed = send_elf(kstuff_path, ps5_addr, elf_port, eof_wait=10.0)
                 ui.ok(f"Sent {kstuff_path.name} ({sent:,} bytes)", resp if resp else ("loader closed cleanly" if closed else ""))
@@ -373,7 +398,7 @@ def run_host(args: argparse.Namespace) -> int:
                     ui.ok("Kstuff settled", f"elfldr responsive on {ps5_addr}:{elf_port}")
 
             if nexhen_path is not None:
-                ui.section("Step 3 · nexHEN")
+                ui.section("Step 4 · nexHEN")
                 nexhen_ports = ports_cfg["nexhen_services"]
                 existing = probe_nexhen_service(ps5_addr, nexhen_ports)
                 if existing:
@@ -402,7 +427,7 @@ def run_host(args: argparse.Namespace) -> int:
                             raise RuntimeError(f"PS5 elfldr ({ps5_addr}:{elf_port}) stopped responding after nexHEN.")
 
             if shadowmount_path is not None:
-                ui.section("Step 4 · ShadowMountPlus & Scan")
+                ui.section("Step 5 · ShadowMountPlus & Scan")
                 sm = ShadowMountClient(ps5_addr, shadowmount_port)
                 if sm.is_ready():
                     ui.skip(f"ShadowMountPlus already active on port {shadowmount_port}", "skipping re-injection")
@@ -439,6 +464,38 @@ def run_host(args: argparse.Namespace) -> int:
                         deferred = (scan_res or {}).get("scan_deferred")
                         detail = "scan deferred (game running)" if deferred else "scanning /data/homebrew"
                         ui.ok("ShadowMountPlus scan triggered", detail)
+
+            if autoloader_path is not None:
+                ui.section("Step 6 · ElNino Autoloader")
+                autoload_plan = build_default_payload_plan(
+                    catalog,
+                    kstuff_delay=int(args.kstuff_delay),
+                    update_payloads=args.update_payloads,
+                    strict_checksums=args.strict_checksums,
+                    nanodns_path=nanodns_path,
+                    kstuff_path=kstuff_path,
+                    nexhen_path=nexhen_path,
+                    shadowmount_path=shadowmount_path,
+                )
+
+                run_step = True
+                if args.interactive:
+                    choice = ui.prompt(
+                        "Sync /data/ps5_autoloader/ & install ElNino Autoloader if missing? [Y/n] "
+                    ).lower()
+                    if choice in {"n", "no"}:
+                        ui.skip("Skipped ElNino Autoloader")
+                        run_step = False
+                if run_step:
+                    setup_elnino_autoloader(
+                        ps5_ip=ps5_addr,
+                        elf_port=elf_port,
+                        ftp_port=args.ftp_port,
+                        autoloader_elf=autoloader_path,
+                        payload_plan=autoload_plan,
+                        reinstall=args.reinstall_autoloader,
+                        force_sync=args.update_payloads,
+                    )
 
         ui.section(f"Host active (DNS {host_ip}:{dns_port} · HTTPS {host_ip}:{https_port})")
         ui.sub("Press Ctrl-C to stop")

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import socket
 import struct
+import time
 
 
 def verify_elf64_x86_64(path: Path) -> tuple[bool, str]:
@@ -39,9 +40,15 @@ def send_elf(
     host: str,
     port: int,
     connect_timeout: float = 15.0,
+    write_timeout: float = 45.0,
     eof_wait: float = 6.0,
+    retries: int = 2,
+    retry_delay: float = 3.0,
 ) -> tuple[int, str, bool]:
     """Stream an ELF payload to PS5 elfldr, send TCP FIN (SHUT_WR), and read response.
+
+    Retries transient timeouts/resets (for example while elfldr is finishing an earlier
+    Payload Manager HTTP fetch right after a cold-boot exploit).
 
     Returns (bytes_sent, response_text, closed_by_peer).
     """
@@ -50,22 +57,31 @@ def send_elf(
         raise ValueError(f"{path.name}: {detail}")
 
     data = path.read_bytes()
-    received = bytearray()
-    closed_by_peer = False
+    last_exc: Exception | None = None
 
-    with socket.create_connection((host, port), timeout=connect_timeout) as sock:
-        sock.settimeout(connect_timeout)
-        sock.sendall(data)
-        sock.shutdown(socket.SHUT_WR)
-        sock.settimeout(eof_wait)
-        while True:
-            try:
-                chunk = sock.recv(4096)
-            except socket.timeout:
-                break
-            if not chunk:
-                closed_by_peer = True
-                break
-            received.extend(chunk)
+    for attempt in range(max(0, retries) + 1):
+        received = bytearray()
+        closed_by_peer = False
+        try:
+            with socket.create_connection((host, port), timeout=connect_timeout) as sock:
+                sock.settimeout(write_timeout)
+                sock.sendall(data)
+                sock.shutdown(socket.SHUT_WR)
+                sock.settimeout(eof_wait)
+                while True:
+                    try:
+                        chunk = sock.recv(4096)
+                    except socket.timeout:
+                        break
+                    if not chunk:
+                        closed_by_peer = True
+                        break
+                    received.extend(chunk)
+            return len(data), received.decode("utf-8", "replace").strip(), closed_by_peer
+        except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError) as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(retry_delay * (attempt + 1))
 
-    return len(data), received.decode("utf-8", "replace").strip(), closed_by_peer
+    assert last_exc is not None
+    raise last_exc

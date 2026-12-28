@@ -7,6 +7,7 @@ import os
 import sys
 
 from . import __version__
+from .commands.autoloader import run_autoloader
 from .commands.doctor import run_doctor
 from .commands.dump import run_dump
 from .commands.homebrew import run_homebrew
@@ -25,29 +26,64 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # ps5ctl host
-    p_host = sub.add_parser("host", help="Start DNS/HTTPS exploit host and auto-load Kstuff -> nexHEN -> ShadowMountPlus")
+    p_host = sub.add_parser(
+        "host",
+        help="Start DNS/HTTPS exploit host and auto-load nanoDNS -> Kstuff -> nexHEN -> ShadowMountPlus -> ElNino Autoloader",
+    )
     p_host.add_argument("--ip", default=os.environ.get("PS5_HOST_IP"), help="Host LAN IPv4 (default: inferred)")
     p_host.add_argument("--upstream", default=os.environ.get("PS5_UPSTREAM_DNS"), help="Upstream DNS IPv4 (default: inferred)")
     p_host.add_argument("--ps5-ip", default=os.environ.get("PS5_ADDR"), help="PS5 LAN IPv4 (default: inferred)")
     p_host.add_argument("--dns-port", type=int, default=None, help="Host DNS UDP port (default: 53)")
     p_host.add_argument("--https-port", type=int, default=None, help="Host HTTPS TCP port (default: 443)")
     p_host.add_argument("--elf-port", type=int, default=None, help="PS5 elfldr TCP port (default: inferred 9021/9020)")
+    p_host.add_argument("--ftp-port", type=int, default=2121, help="PS5 FTP port for autoload.txt staging (default: 2121)")
     p_host.add_argument("--shadowmount-port", type=int, default=10101, help="ShadowMountPlus API port (default: 10101)")
     p_host.add_argument("--engine-url", default=os.environ.get("PS5UPLOAD_ENGINE_URL", "http://127.0.0.1:19113"))
+    p_host.add_argument("--nanodns", default=None, help="Explicit nanoDNS ELF path")
     p_host.add_argument("--kstuff", default=None, help="Explicit Kstuff 14.xx ELF path")
     p_host.add_argument("--nexhen", default=None, help="Explicit nexHEN ELF path")
     p_host.add_argument("--shadowmount", default=None, help="Explicit ShadowMountPlus ELF path")
+    p_host.add_argument("--autoloader", default=None, help="Explicit eymenhuda ElNino Autoloader ELF path")
     p_host.add_argument("--update-payloads", action="store_true", help="Re-download latest upstream payloads")
     p_host.add_argument("--strict-checksums", action="store_true", help="Abort on non-pinned local payload checksums")
     p_host.add_argument("--host-only", action="store_true", help="Start only the DNS/HTTPS exploit host")
     p_host.add_argument("--no-ps5upload", action="store_true", help="Skip optional PS5Upload companion launch")
+    p_host.add_argument("--skip-nanodns", action="store_true", help="Skip nanoDNS stage")
     p_host.add_argument("--skip-kstuff", action="store_true", help="Skip Kstuff stage")
     p_host.add_argument("--skip-nexhen", action="store_true", help="Skip nexHEN stage")
     p_host.add_argument("--skip-shadowmount", action="store_true", help="Skip ShadowMountPlus + scan stage")
+    p_host.add_argument("--skip-autoloader", action="store_true", help="Skip ElNino Autoloader & /data/ps5_autoloader/ stage")
+    p_host.add_argument("--reinstall-autoloader", action="store_true", help="Re-send ElNino Autoloader ELF even if already installed")
     p_host.add_argument("--kstuff-delay", type=int, default=7, help="Seconds for Kstuff patches to settle (default: 7)")
     p_host.add_argument("-i", "--interactive", action="store_true", help="Pause for Enter confirmation before each stage")
     p_host.add_argument("--dry-run", action="store_true", help="Print inferred recommendations and exit")
     p_host.set_defaults(func=run_host)
+
+    # ps5ctl autoloader
+    p_auto = sub.add_parser(
+        "autoloader",
+        help="Install eymenhuda ElNino Autoloader on PS5 home screen and sync /data/ps5_autoloader/autoload.txt",
+    )
+    p_auto.add_argument("--ps5-ip", default=None, help="PS5 LAN IPv4 (default: inferred/saved)")
+    p_auto.add_argument("--elf-port", type=int, default=None, help="PS5 elfldr TCP port (default: 9021)")
+    p_auto.add_argument("--ftp-port", type=int, default=2121, help="PS5 FTP port (default: 2121)")
+    p_auto.add_argument("--autoloader", default=None, help="Explicit eymenhuda ElNino Autoloader ELF path")
+    p_auto.add_argument("--nanodns", default=None, help="Explicit nanoDNS ELF path")
+    p_auto.add_argument("--kstuff", default=None, help="Explicit Kstuff 14.xx ELF path")
+    p_auto.add_argument("--nexhen", default=None, help="Explicit nexHEN ELF path")
+    p_auto.add_argument("--shadowmount", default=None, help="Explicit ShadowMountPlus ELF path")
+    p_auto.add_argument("--nanodns-only", action="store_true", help="Only include nanodns.elf in /data/ps5_autoloader/autoload.txt")
+    p_auto.add_argument("--skip-nanodns", action="store_true", help="Exclude nanoDNS from autoload.txt")
+    p_auto.add_argument("--skip-kstuff", action="store_true", help="Exclude Kstuff from autoload.txt")
+    p_auto.add_argument("--skip-nexhen", action="store_true", help="Exclude nexHEN from autoload.txt")
+    p_auto.add_argument("--skip-shadowmount", action="store_true", help="Exclude ShadowMountPlus from autoload.txt")
+    p_auto.add_argument("--kstuff-delay", type=int, default=7, help="Delay in seconds after Kstuff in autoload.txt (default: 7)")
+    p_auto.add_argument("--update-payloads", action="store_true", help="Re-download latest upstream payloads and autoloader")
+    p_auto.add_argument("--strict-checksums", action="store_true", help="Abort on non-pinned local payload checksums")
+    p_auto.add_argument("--reinstall", action="store_true", help="Re-send ElNino Autoloader ELF even if already installed")
+    p_auto.add_argument("--sync-only", action="store_true", help="Only sync /data/ps5_autoloader/ ELFs and autoload.txt over FTP")
+    p_auto.add_argument("--dry-run", action="store_true", help="Preview target and generated autoload.txt without sending")
+    p_auto.set_defaults(func=run_autoloader)
 
     # ps5ctl payload
     p_pay = sub.add_parser("payload", help="List, verify, or send PS5 ELF payloads to elfldr")
@@ -59,8 +95,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pay_verify = pay_sub.add_parser("verify", help="Verify cached payload ELF64 headers and SHA-256 digests")
     p_pay_verify.set_defaults(func=run_payload)
 
-    p_pay_send = pay_sub.add_parser("send", help="Send a cataloged payload (kstuff|nexhen|shadowmount) or local .elf")
-    p_pay_send.add_argument("target", help="Payload name (kstuff, nexhen, shadowmount) or path to an .elf file")
+    p_pay_send = pay_sub.add_parser("send", help="Send a cataloged payload (nanodns|kstuff|nexhen|shadowmount|autoloader) or local .elf")
+    p_pay_send.add_argument("target", help="Payload name (nanodns, kstuff, nexhen, shadowmount, autoloader) or path to an .elf file")
     p_pay_send.add_argument("--ps5-ip", default=os.environ.get("PS5_ADDR"), help="PS5 LAN IPv4 (default: inferred/saved)")
     p_pay_send.add_argument("--elf-port", type=int, default=None, help="PS5 elfldr TCP port (default: 9021)")
     p_pay_send.add_argument("--update", action="store_true", help="Force re-download before sending")

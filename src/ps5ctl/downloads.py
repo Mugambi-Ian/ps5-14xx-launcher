@@ -206,25 +206,6 @@ def ensure_payload(
                     target = primary
             ui.ok(f"Ready: {label}", target.name)
 
-    elif name == "nexhen":
-        target = existing or primary
-        if update or existing is None:
-            with ui.spinner(f"Downloading latest {label}..."):
-                download_atomic(spec["url"], primary)
-                digest = sha256_file(primary)
-                write_sidecar_sha256(primary, digest)
-                target = primary
-            ui.ok(f"Cached {primary.name}", f"sha256 {digest[:16]}…")
-        else:
-            sidecar = read_sidecar_sha256(target)
-            if sidecar:
-                actual = sha256_file(target)
-                if actual != sidecar:
-                    msg = f"Cached {label} checksum changed (expected {sidecar[:12]}…, got {actual[:12]}…)"
-                    if strict:
-                        raise IOError(msg)
-                    ui.warn(msg)
-
     elif name == "shadowmount":
         target = existing or primary
         pinned_sha = spec["pinned_sha256"].lower()
@@ -259,6 +240,24 @@ def ensure_payload(
                     target = primary
                 elif choice != "u":
                     raise IOError(f"Aborted due to {label} checksum mismatch.")
+    elif "url" in spec:
+        target = existing or primary
+        if update or existing is None:
+            with ui.spinner(f"Downloading latest {label}..."):
+                download_atomic(spec["url"], primary)
+                digest = sha256_file(primary)
+                write_sidecar_sha256(primary, digest)
+                target = primary
+            ui.ok(f"Cached {primary.name}", f"sha256 {digest[:16]}…")
+        else:
+            sidecar = read_sidecar_sha256(target)
+            if sidecar:
+                actual = sha256_file(target)
+                if actual != sidecar:
+                    msg = f"Cached {label} checksum changed (expected {sidecar[:12]}…, got {actual[:12]}…)"
+                    if strict:
+                        raise IOError(msg)
+                    ui.warn(msg)
     else:
         raise KeyError(f"Unknown payload name: {name}")
 

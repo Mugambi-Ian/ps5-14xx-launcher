@@ -1,6 +1,6 @@
 # PS5 14.xx Launcher (`ps5ctl`)
 
-Cross-platform CLI for PS5 `14.00 – 14.42` exploit hosting, automated payload loading (`Kstuff` → `nexHEN` → `ShadowMountPlus`), file/PKG deployment, and homebrew syncing.
+Cross-platform CLI for PS5 `14.00 – 14.42` exploit hosting, automated payload loading (`nanoDNS` → `Kstuff` → `nexHEN` → `ShadowMountPlus` → `ElNino Autoloader`), file/PKG deployment, and homebrew syncing.
 
 ## Setup
 
@@ -15,11 +15,12 @@ Requires **Python 3.9+** (stdlib only) and **Node.js >= 18.3** (for `ps5-14xx-ho
 ## Commands
 
 ```bash
-./ps5ctl host                       # Start DNS/HTTPS host + auto-load Kstuff -> nexHEN -> ShadowMountPlus -> Scan
+./ps5ctl host                       # Start DNS/HTTPS host + auto-load nanoDNS -> Kstuff -> nexHEN -> ShadowMountPlus -> ElNino Autoloader
 ./ps5ctl host --interactive         # Manual Enter confirmation before each stage
 ./ps5ctl host --dry-run             # Preview inferred Host IP, ports, and PS5 target
+./ps5ctl autoloader                 # Install eymenhuda ElNino Autoloader on PS5 home screen & sync /data/ps5_autoloader/autoload.txt
 ./ps5ctl payload list               # Show cached payloads and SHA-256 status
-./ps5ctl payload send nexhen        # Send kstuff, nexhen, shadowmount, or any local .elf
+./ps5ctl payload send nanodns       # Send nanodns, kstuff, nexhen, shadowmount, autoloader, or any local .elf
 ./ps5ctl dump <src> <ps5-dest>      # Upload a local file or folder to the PS5 (PS5Upload or FTP)
 ./ps5ctl install <path>             # Install a .pkg, .zip, PPSA* title folder, or .elf
 ./ps5ctl homebrew list              # Show configured homebrew projects

@@ -21,6 +21,20 @@ from .paths import DOWNLOADS_DIR, HOST_CERT, HOST_JS, HOST_ROOT
 from .ui import ui
 
 
+_DETACH_LAUNCHER_JS = r"""
+const fs = require("fs");
+const { spawn } = require("child_process");
+const [logFile, supervisorCode, ...supArgs] = process.argv.slice(1);
+const outFd = fs.openSync(logFile, "a");
+const child = spawn(process.execPath, ["-e", supervisorCode, ...supArgs], {
+  detached: true,
+  stdio: ["ignore", outFd, outFd],
+});
+fs.closeSync(outFd);
+child.unref();
+"""
+
+
 _SUPERVISOR_JS = r"""
 const fs = require("fs");
 const { spawn } = require("child_process");
@@ -154,6 +168,7 @@ class HostSupervisor:
         self.state_file: Path | None = None
         self.stop_file: Path | None = None
         self.proc: subprocess.Popen | None = None
+        self._detached: bool = False
         self._log_fh = None
 
     def start(self, startup_timeout: float = 10.0) -> None:
@@ -169,55 +184,64 @@ class HostSupervisor:
         self.log_file.write_text("", encoding="utf-8")
         self.state_file.write_text("", encoding="utf-8")
 
-        if self.priv_cmd == "sudo":
-            subprocess.run(["sudo", "-v"], check=True)
-        elif self.priv_cmd == "doas":
-            subprocess.run(["doas", "true"], check=True)
+        sup_args = [
+            str(self.stop_file),
+            str(self.state_file),
+            str(self.host_js),
+            "--root",
+            str(self.host_root),
+            "--ip",
+            self.ip,
+            "--port",
+            str(self.https_port),
+            "--dns-port",
+            str(self.dns_port),
+            "--upstream",
+            self.upstream,
+        ]
 
-        cmd: list[str] = []
-        if self.priv_cmd == "sudo":
-            # -n prevents sudo from touching the controlling TTY after foreground `sudo -v`
-            cmd.extend(["sudo", "-n"])
-        elif self.priv_cmd:
-            cmd.append(self.priv_cmd)
-        cmd.extend(
-            [
-                self.node_bin,
-                "-e",
-                _SUPERVISOR_JS,
-                str(self.stop_file),
-                str(self.state_file),
-                str(self.host_js),
-                "--root",
-                str(self.host_root),
-                "--ip",
-                self.ip,
-                "--port",
-                str(self.https_port),
-                "--dns-port",
-                str(self.dns_port),
-                "--upstream",
-                self.upstream,
-            ]
-        )
+        if self.priv_cmd:
+            # Authenticate on the user's controlling TTY so macOS per-TTY sudo tickets work,
+            # then spawn the supervisor detached via a short-lived elevated launcher that exits
+            # immediately (so sudo's `use_pty` restores the terminal cleanly with no staircase output).
+            if self.priv_cmd == "sudo":
+                subprocess.run(["sudo", "-v"], check=True)
+                launch_cmd = ["sudo", "-n"]
+            elif self.priv_cmd == "doas":
+                subprocess.run(["doas", "true"], check=True)
+                launch_cmd = ["doas"]
+            else:
+                launch_cmd = [self.priv_cmd]
 
-        self._log_fh = self.log_file.open("w", encoding="utf-8")
-        # Detach background host from the user's controlling TTY so sudo's `use_pty`
-        # never puts the terminal into raw/-onlcr mode (which causes staircase output).
-        popen_kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": self._log_fh,
-            "stderr": subprocess.STDOUT,
-        }
-        if os.name != "nt":
-            popen_kwargs["start_new_session"] = True
-        self.proc = subprocess.Popen(cmd, **popen_kwargs)
+            launch_cmd.extend([self.node_bin, "-e", _DETACH_LAUNCHER_JS, str(self.log_file), _SUPERVISOR_JS, *sup_args])
+            res = subprocess.run(launch_cmd, capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or "").strip()
+                self.stop()
+                raise RuntimeError(
+                    f"PS5 exploit host failed to launch with {self.priv_cmd}.\n{err}"
+                )
+            self._detached = True
+        else:
+            cmd = [self.node_bin, "-e", _SUPERVISOR_JS, *sup_args]
+            self._log_fh = self.log_file.open("w", encoding="utf-8")
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": self._log_fh,
+                "stderr": subprocess.STDOUT,
+            }
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+            self.proc = subprocess.Popen(cmd, **popen_kwargs)
+            self._detached = False
 
         https_marker = f"https {self.ip}:{self.https_port}"
         dns_marker = f"dns {self.ip}:{self.dns_port}"
         deadline = time.monotonic() + startup_timeout
         while time.monotonic() < deadline:
-            if self.state_file.stat().st_size > 0 or self.proc.poll() is not None:
+            if self.state_file.stat().st_size > 0:
+                break
+            if self.proc is not None and self.proc.poll() is not None:
                 break
             text = self.log_file.read_text(encoding="utf-8", errors="replace")
             if https_marker in text and dns_marker in text:
@@ -231,9 +255,11 @@ class HostSupervisor:
         )
 
     def is_alive(self) -> bool:
-        if self.proc is None:
-            return False
         if self.state_file and self.state_file.is_file() and self.state_file.stat().st_size > 0:
+            return False
+        if self._detached:
+            return self.run_dir is not None and self.run_dir.is_dir()
+        if self.proc is None:
             return False
         return self.proc.poll() is None
 
@@ -248,20 +274,21 @@ class HostSupervisor:
                 self.stop_file.write_text("stop\n", encoding="utf-8")
             except OSError:
                 pass
-        if self.proc is not None:
+        if self.proc is not None or self._detached:
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
-                if self.proc.poll() is not None:
+                if self.proc is not None and self.proc.poll() is not None:
                     break
                 if self.state_file and self.state_file.is_file() and self.state_file.stat().st_size > 0:
                     break
                 time.sleep(0.1)
-            if self.proc.poll() is None and not self.priv_cmd:
+            if self.proc is not None and self.proc.poll() is None and not self.priv_cmd:
                 try:
                     self.proc.terminate()
                     self.proc.wait(timeout=2.0)
                 except (OSError, subprocess.SubprocessError):
                     pass
+        self._detached = False
         if self._log_fh is not None:
             try:
                 self._log_fh.close()

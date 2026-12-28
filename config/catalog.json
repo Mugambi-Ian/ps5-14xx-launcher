@@ -11,6 +11,12 @@
     "ps5_probe": [9021, 9020, 10101, 9120, 9295]
   },
   "payloads": {
+    "nanodns": {
+      "label": "nanoDNS",
+      "repo": "drakmor/nanoDNS",
+      "url": "https://github.com/drakmor/nanoDNS/releases/latest/download/nanodns.elf",
+      "cache_path": "drakmor__nanoDNS/nanodns.elf"
+    },
     "kstuff": {
       "label": "Kstuff 14.xx",
       "repo": "EchoStretch/kstuff-ng",
@@ -34,6 +40,12 @@
       "pinned_sha256": "ae28a25402ffa3d11edf0de835aab052d2514ac7b1a4b0a50c38ddb853b5986e",
       "latest_url": "https://github.com/drakmor/ShadowMountPlus/releases/latest/download/shadowmountplus.elf",
       "cache_path": "drakmor__ShadowMountPlus/shadowmountplus.elf"
+    },
+    "autoloader": {
+      "label": "ElNino Autoloader",
+      "repo": "eymenhuda/elnino-autoloader",
+      "url": "https://github.com/eymenhuda/elnino-autoloader/releases/latest/download/eymenhuda-elninoautoloader.elf",
+      "cache_path": "eymenhuda__elnino-autoloader/eymenhuda-elninoautoloader.elf"
     }
   },
   "homebrew": [
@@ -50,7 +62,8 @@
     { "label": "Nightshade", "repo": "Oliv3rmoon/Nightshade", "kind": "ps5" },
     { "label": "KB-RPCS3", "repo": "kamb205/KB-RPCS3", "kind": "ps5" },
     { "label": "PS5SX3", "repo": "Swordpdf/PS5SX3", "kind": "ps5" },
-    { "label": "Mariachii", "repo": "mihawk-99/PS5_Mariachii", "kind": "ps5" }
+    { "label": "Mariachii", "repo": "mihawk-99/PS5_Mariachii", "kind": "ps5" },
+    { "label": "Stremio PS5", "repo": "Sp9nky/unofficial-stremio-ps5-port", "kind": "ps5" }
   ],
   "sony_ouis": [
     "00:04:1f", "00:13:15", "00:15:c1", "00:19:c5", "00:1d:0d", "00:1f:a7",
