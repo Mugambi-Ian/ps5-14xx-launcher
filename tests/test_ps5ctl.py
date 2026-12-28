@@ -25,7 +25,7 @@ from ps5ctl.net import (
     normalize_mac,
     rank_host_ips,
 )
-from ps5ctl.paths import HOST_CERT, HOST_JS, HOST_ROOT, load_catalog
+from ps5ctl.paths import FILTERED_HOST_JS, HOST_CERT, HOST_JS, HOST_ROOT, load_catalog
 from ps5ctl.services import HostSupervisor, detect_privilege_cmd, find_node
 from ps5ctl.transfer import TransferMeter, format_bytes, format_duration, normalize_ps5_path
 from ps5ctl.ui import Console, sanitize, truncate, visible_len
@@ -49,6 +49,7 @@ class TestCatalogAndPaths(unittest.TestCase):
     def test_submodule_paths_exist(self) -> None:
         self.assertTrue(HOST_ROOT.is_dir())
         self.assertTrue(HOST_JS.is_file())
+        self.assertTrue(FILTERED_HOST_JS.is_file())
         self.assertTrue(HOST_CERT.is_file())
 
 
@@ -316,6 +317,109 @@ class TestElNinoAutoloader(unittest.TestCase):
         self.assertTrue(auto_args.nanodns_only)
         self.assertTrue(auto_args.reinstall)
         self.assertTrue(auto_args.dry_run)
+
+    def test_host_server_dns_filters_nanodns_rules(self) -> None:
+        import socket
+        import struct
+        import threading
+
+        def encode_query(domain: str, qtype: int = 1, txid: int = 0x1234) -> bytes:
+            header = struct.pack(">HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+            qname = b"".join(bytes([len(p)]) + p.encode("ascii") for p in domain.split(".")) + b"\x00"
+            return header + qname + struct.pack(">HH", qtype, 1)
+
+        def free_port(sock_type: int) -> int:
+            with socket.socket(socket.AF_INET, sock_type) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        # Spin up a tiny fake upstream DNS server that answers 9.9.9.9 and records received queries.
+        upstream_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        upstream_sock.bind(("127.0.0.1", 0))
+        upstream_sock.settimeout(0.2)
+        upstream_port = int(upstream_sock.getsockname()[1])
+        forwarded_packets: list[bytes] = []
+        stop_upstream = threading.Event()
+
+        def _serve_upstream() -> None:
+            while not stop_upstream.is_set():
+                try:
+                    pkt, addr = upstream_sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                forwarded_packets.append(pkt)
+                txid = pkt[:2]
+                q = pkt[12:]
+                hdr = txid + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0)
+                ans = struct.pack(">HHHIH", 0xC00C, 1, 1, 60, 4) + bytes([9, 9, 9, 9])
+                upstream_sock.sendto(hdr + q + ans, addr)
+
+        t = threading.Thread(target=_serve_upstream, daemon=True)
+        t.start()
+
+        dns_port = free_port(socket.SOCK_DGRAM)
+        https_port = free_port(socket.SOCK_STREAM)
+        node_bin, _ = find_node()
+        sup = HostSupervisor(
+            node_bin=node_bin,
+            ip="127.0.0.1",
+            upstream="127.0.0.1",
+            upstream_port=upstream_port,
+            dns_port=dns_port,
+            https_port=https_port,
+            priv_cmd="",
+            host_js=FILTERED_HOST_JS,
+            host_root=HOST_ROOT,
+            host_cert=HOST_CERT,
+            dns_rules=load_catalog()["dns_filter"],
+        )
+
+        def ask(domain: str, qtype: int = 1) -> tuple[int, bytes]:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as c:
+                c.settimeout(3.0)
+                try:
+                    c.sendto(encode_query(domain, qtype=qtype), ("127.0.0.1", dns_port))
+                except PermissionError:
+                    self.skipTest("UDP loopback sockets blocked by sandbox")
+                resp, _ = c.recvfrom(4096)
+            rcode = struct.unpack(">H", resp[2:4])[0] & 0x0F
+            return rcode, resp
+
+        try:
+            with sup:
+                # 1. Exploit manual host redirects to host IP (127.0.0.1), never forwarded.
+                rcode, resp = ask("manuals.playstation.net")
+                self.assertEqual(rcode, 0)
+                self.assertEqual(resp[-4:], bytes([127, 0, 0, 1]))
+
+                # 2. All nanoDNS overrides + Sony domains must be blocked (NXDOMAIN=3) and never forwarded.
+                for blocked in (
+                    "duk01.ps5.update.playstation.net",
+                    "playstation.com",
+                    "dl.psndl.net",
+                    "psndl.net",
+                    "auth.api.sonyentertainmentnetwork.com",
+                    "update.scea.com",
+                    "telemetry.scee.com",
+                ):
+                    rcode, _ = ask(blocked)
+                    self.assertEqual(rcode, 3, f"Expected NXDOMAIN for {blocked}")
+                self.assertEqual(len(forwarded_packets), 0)
+
+                # 3. nanoDNS safe exceptions and regular domains are forwarded to upstream (9.9.9.9).
+                for allowed in ("post.net.playstation.net", "ena.net.playstation.net", "github.com"):
+                    rcode, resp = ask(allowed)
+                    self.assertEqual(rcode, 0, f"Expected NOERROR for {allowed}")
+                    self.assertEqual(resp[-4:], bytes([9, 9, 9, 9]))
+                self.assertEqual(len(forwarded_packets), 3)
+        finally:
+            stop_upstream.set()
+            upstream_sock.close()
+            t.join(timeout=1.0)
+            if sup.log_file:
+                sup.log_file.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

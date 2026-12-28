@@ -315,6 +315,7 @@ def run_host(args: argparse.Namespace) -> int:
         dns_port=dns_port,
         https_port=https_port,
         priv_cmd=priv_cmd,
+        dns_rules=catalog.get("dns_filter"),
     ) as supervisor:
         ui.ok(f"Host listening on DNS {host_ip}:{dns_port} and HTTPS {host_ip}:{https_port}")
 

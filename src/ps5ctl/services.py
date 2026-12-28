@@ -17,7 +17,7 @@ from urllib.parse import quote
 import urllib.request
 
 from .net import os_kind, tcp_probe
-from .paths import DOWNLOADS_DIR, HOST_CERT, HOST_JS, HOST_ROOT
+from .paths import DOWNLOADS_DIR, FILTERED_HOST_JS, HOST_CERT, HOST_ROOT, load_catalog
 from .ui import ui
 
 
@@ -139,7 +139,7 @@ def detect_privilege_cmd(dns_port: int, https_port: int, node_bin: str) -> str:
 
 
 class HostSupervisor:
-    """Runs ps5-14xx-host/tools/host.js with bind verification and orphan-free STOP_FILE shutdown."""
+    """Runs the DNS/HTTPS exploit host with nanoDNS filtering, bind checks, and orphan-free shutdown."""
 
     def __init__(
         self,
@@ -149,24 +149,29 @@ class HostSupervisor:
         dns_port: int = 53,
         https_port: int = 443,
         priv_cmd: str = "",
-        host_js: Path = HOST_JS,
+        host_js: Path = FILTERED_HOST_JS,
         host_root: Path = HOST_ROOT,
         host_cert: Path = HOST_CERT,
+        dns_rules: dict[str, Any] | None = None,
+        upstream_port: int = 53,
     ) -> None:
         self.node_bin = node_bin
         self.ip = ip
         self.upstream = upstream
+        self.upstream_port = upstream_port
         self.dns_port = dns_port
         self.https_port = https_port
         self.priv_cmd = priv_cmd
         self.host_js = host_js
         self.host_root = host_root
         self.host_cert = host_cert
+        self.dns_rules = dns_rules
 
         self.run_dir: Path | None = None
         self.log_file: Path | None = None
         self.state_file: Path | None = None
         self.stop_file: Path | None = None
+        self.rules_file: Path | None = None
         self.proc: subprocess.Popen | None = None
         self._detached: bool = False
         self._log_fh = None
@@ -199,6 +204,19 @@ class HostSupervisor:
             "--upstream",
             self.upstream,
         ]
+        if self.host_js == FILTERED_HOST_JS:
+            rules_data = self.dns_rules
+            if rules_data is None:
+                try:
+                    rules_data = load_catalog().get("dns_filter")
+                except Exception:
+                    rules_data = None
+            if rules_data:
+                self.rules_file = self.run_dir / "dns-rules.json"
+                self.rules_file.write_text(json.dumps(rules_data), encoding="utf-8")
+                sup_args.extend(["--rules", str(self.rules_file)])
+            if self.upstream_port != 53:
+                sup_args.extend(["--upstream-port", str(self.upstream_port)])
 
         if self.priv_cmd:
             # Authenticate on the user's controlling TTY so macOS per-TTY sudo tickets work,

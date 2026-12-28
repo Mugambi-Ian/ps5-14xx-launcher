@@ -31,7 +31,7 @@ Requires **Python 3.9+** (stdlib only) and **Node.js >= 18.3** (for `ps5-14xx-ho
 ## Layout
 
 - `ps5ctl` — CLI entrypoint
-- `config/catalog.json` — payloads, pinned SHA-256 checksums, homebrew list, Sony MAC OUIs, default ports
-- `src/ps5ctl/` — shared library (`net`, `elfldr`, `downloads`, `transfer`, `services`, `ui`, `commands/`)
+- `config/catalog.json` — payloads, pinned SHA-256 checksums, shared `nanoDNS` / host DNS filter rules, homebrew list, Sony MAC OUIs, default ports
+- `src/ps5ctl/` — shared library (`net`, `elfldr`, `downloads`, `transfer`, `services`, `host_server.js`, `ui`, `commands/`)
 - `tests/` — stdlib unit tests (`python3 -m unittest discover -s tests -v`)
 - `ps5-14xx-host/` — upstream [`Edigax/ps5-14xx-host`](https://github.com/Edigax/ps5-14xx-host) submodule

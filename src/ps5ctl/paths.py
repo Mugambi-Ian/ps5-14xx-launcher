@@ -11,6 +11,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HOST_ROOT = REPO_ROOT / "ps5-14xx-host"
 HOST_JS = HOST_ROOT / "tools" / "host.js"
+FILTERED_HOST_JS = Path(__file__).resolve().parent / "host_server.js"
 HOST_CERT = HOST_ROOT / "certs" / "localhost.pem"
 DOWNLOADS_DIR = HOST_ROOT / "downloads" / "ps5-homebrew"
 CATALOG_PATH = REPO_ROOT / "config" / "catalog.json"

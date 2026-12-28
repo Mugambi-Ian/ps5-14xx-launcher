@@ -65,6 +65,34 @@
     { "label": "Mariachii", "repo": "mihawk-99/PS5_Mariachii", "kind": "ps5" },
     { "label": "Stremio PS5", "repo": "Sp9nky/unofficial-stremio-ps5-port", "kind": "ps5" }
   ],
+  "dns_filter": {
+    "redirect_masks": [
+      "manuals.playstation.*"
+    ],
+    "overrides": [
+      "*.playstation.com",
+      "*.playstation.com.*",
+      "playstation.com",
+      "*.playstation.net",
+      "*.playstation.net.*",
+      "playstation.net",
+      "*.psndl.net",
+      "psndl.net",
+      "*.sonyentertainmentnetwork.com",
+      "sonyentertainmentnetwork.com",
+      "*sonyentertainmentnetwork*",
+      "*scea*",
+      "*scee*",
+      "*scej*"
+    ],
+    "exceptions": [
+      "feature.api.playstation.com",
+      "*.stun.playstation.net",
+      "stun.*.playstation.net",
+      "ena.net.playstation.net",
+      "post.net.playstation.net"
+    ]
+  },
   "sony_ouis": [
     "00:04:1f", "00:13:15", "00:15:c1", "00:19:c5", "00:1d:0d", "00:1f:a7",
     "00:24:8d", "00:d9:d1", "00:e4:21", "04:76:6e", "28:0d:fc", "2c:9e:00",

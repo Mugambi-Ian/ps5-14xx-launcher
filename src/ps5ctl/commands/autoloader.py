@@ -24,41 +24,35 @@ NANODNS_DELAY_MS = 1000
 NEXHEN_DELAY_MS = 5000
 
 
-def build_nanodns_ini() -> str:
+def build_nanodns_ini(dns_filter: dict[str, Any] | None = None) -> str:
     """Build /data/nanodns/nanodns.ini with gateway-first upstream and Sony update blocks."""
-    return (
-        "# Managed by ps5ctl (drakmor/nanoDNS)\n"
-        "[general]\n"
-        "log=/data/nanodns/nanodns.log\n"
-        "debug=0\n"
-        "quiet=0\n"
-        "bind=127.0.0.1\n"
-        "bind6=::1\n"
-        "\n"
-        "[upstream]\n"
-        "server=gateway\n"
-        "server=1.1.1.1\n"
-        "server=8.8.8.8\n"
-        "server=77.88.8.8\n"
-        "timeout_ms=1500\n"
-        "\n"
-        "[overrides]\n"
-        "*.playstation.com=0.0.0.0\n"
-        "*.playstation.com.*=0.0.0.0\n"
-        "playstation.com=0.0.0.0\n"
-        "*.playstation.net=0.0.0.0\n"
-        "*.playstation.net.*=0.0.0.0\n"
-        "*.psndl.net=0.0.0.0\n"
-        "playstation.net=0.0.0.0\n"
-        "psndl.net=0.0.0.0\n"
-        "\n"
-        "[exceptions]\n"
-        "feature.api.playstation.com\n"
-        "*.stun.playstation.net\n"
-        "stun.*.playstation.net\n"
-        "ena.net.playstation.net\n"
-        "post.net.playstation.net\n"
-    )
+    if dns_filter is None:
+        dns_filter = load_catalog().get("dns_filter", {})
+    overrides = [str(m).strip() for m in dns_filter.get("overrides", []) if str(m).strip()]
+    exceptions = [str(m).strip() for m in dns_filter.get("exceptions", []) if str(m).strip()]
+    lines = [
+        "# Managed by ps5ctl (drakmor/nanoDNS)",
+        "[general]",
+        "log=/data/nanodns/nanodns.log",
+        "debug=0",
+        "quiet=0",
+        "bind=127.0.0.1",
+        "bind6=::1",
+        "",
+        "[upstream]",
+        "server=gateway",
+        "server=1.1.1.1",
+        "server=8.8.8.8",
+        "server=77.88.8.8",
+        "timeout_ms=1500",
+        "",
+        "[overrides]",
+    ]
+    for mask in overrides:
+        lines.append(f"{mask}=0.0.0.0")
+    lines.extend(["", "[exceptions]"])
+    lines.extend(exceptions)
+    return "\n".join(lines) + "\n"
 
 
 def build_autoload_txt(entries: list[tuple[str, int]]) -> str:
