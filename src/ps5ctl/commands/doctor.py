@@ -13,6 +13,7 @@ from ..net import (
     discover_ps5_across_interfaces,
     format_interface_tag,
     infer_upstream_dns,
+    is_slow_ethernet_media,
     list_direct_interfaces,
     list_host_interfaces,
     os_kind,
@@ -85,8 +86,7 @@ def run_doctor(args: argparse.Namespace) -> int:
         ui.kv_block(kv_rows)
 
         for di in direct_ifaces:
-            low_media = (di.media or "").lower()
-            if any(tok in low_media for tok in ("100base", "10base", "100mb/s", "10mb/s")):
+            if is_slow_ethernet_media(di.media):
                 ui.warn(
                     f"Direct adapter {di.iface} is linked at {di.media} (~11 MB/s ceiling)",
                     "Switch to a Gigabit USB 3.0 adapter + Cat5e/Cat6 cable for ~100 MB/s",

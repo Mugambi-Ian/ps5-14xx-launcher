@@ -19,12 +19,16 @@ from ps5ctl.elfldr import send_elf, verify_elf64_x86_64
 from ps5ctl.net import (
     DefaultRoute,
     HostInterface,
+    _classify_windows_adapter,
+    _parse_windows_adapter_rows,
     discover_ps5_across_interfaces,
     discover_ps5_candidates,
     infer_direct_peer_ip,
+    is_slow_ethernet_media,
     is_valid_ipv4,
     is_valid_port,
     list_direct_interfaces,
+    list_host_interfaces,
     normalize_mac,
     rank_host_ips,
 )
@@ -167,6 +171,47 @@ class TestNetValidationAndInference(unittest.TestCase):
             p_big.write_bytes(b"x" * 5000)
             ordered = _sort_files_lpt([p_small, p_mid, p_big])
             self.assertEqual([p.name for p, _ in ordered], ["z_big.bin", "m_mid.bin", "a_small.bin"])
+
+    def test_windows_unconfigured_ethernet_and_speed_detection(self) -> None:
+        from unittest.mock import patch
+
+        sample_ps = "\n".join(
+            [
+                "Wi-Fi\tIntel(R) Wi-Fi 6E AX211 160MHz\tUp\t866.7 Mbps\tNative 802.11\tNative 802.11\tTrue\t192.168.8.40/24",
+                "Ethernet 2\tIntel(R) I225-V #2\tUp\t1 Gbps\t802.3\t802.3\tTrue\t",
+                "vEthernet (WSL)\tHyper-V Virtual Ethernet Adapter\tUp\t10 Gbps\t802.3\tUnspecified\tFalse\t172.24.16.1/20",
+                "Ethernet\tRealtek PCIe GbE Family Controller\tDisconnected\t0 bps\t802.3\t802.3\tTrue\t",
+            ]
+        )
+        rows = _parse_windows_adapter_rows(sample_ps)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(
+            _classify_windows_adapter("Ethernet 2", "Intel(R) I225-V #2", "802.3", "802.3", "True", "1 Gbps"),
+            "wired",
+        )
+        self.assertEqual(
+            _classify_windows_adapter("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", "802.3", "Unspecified", "False", "10 Gbps"),
+            "virtual",
+        )
+        with (
+            patch("ps5ctl.net.os_kind", return_value="windows"),
+            patch("ps5ctl.net._find_powershell", return_value="powershell"),
+            patch("ps5ctl.net._run_cmd", return_value=sample_ps),
+        ):
+            ifaces = list_host_interfaces(include_link_local=True, include_unconfigured=True)
+            direct = list_direct_interfaces(DefaultRoute(gateway="192.168.8.1", iface="Wi-Fi", src_ip="192.168.8.40"))
+        self.assertEqual([i.iface for i in direct], ["Ethernet 2"])
+        self.assertEqual(direct[0].ip, "")
+        self.assertEqual(direct[0].media, "1 Gbps")
+        self.assertTrue(any(i.iface == "Wi-Fi" and i.kind == "wifi" for i in ifaces))
+
+        self.assertTrue(is_slow_ethernet_media("100 Mbps"))
+        self.assertTrue(is_slow_ethernet_media("100baseTX"))
+        self.assertTrue(is_slow_ethernet_media("10 Mbps"))
+        self.assertFalse(is_slow_ethernet_media("1 Gbps"))
+        self.assertFalse(is_slow_ethernet_media("1000baseT"))
+        self.assertFalse(is_slow_ethernet_media("2.5 Gbps"))
+        self.assertFalse(is_slow_ethernet_media("10 Gbps"))
 
 
 class TestHomebrewAndElfValidation(unittest.TestCase):

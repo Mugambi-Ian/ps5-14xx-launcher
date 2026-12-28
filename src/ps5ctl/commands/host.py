@@ -23,6 +23,7 @@ from ..net import (
     format_interface_tag,
     infer_direct_peer_ip,
     infer_upstream_dns,
+    is_slow_ethernet_media,
     is_valid_ipv4,
     is_valid_port,
     list_direct_interfaces,
@@ -40,11 +41,6 @@ from ..services import (
     probe_nexhen_service,
 )
 from ..ui import sanitize, ui
-
-
-def _is_100m_or_slower(media: str) -> bool:
-    low = (media or "").lower()
-    return any(tok in low for tok in ("100base", "10base", "100mb/s", "10mb/s"))
 
 
 def _select_direct_host_ip(
@@ -430,7 +426,7 @@ def run_host(args: argparse.Namespace) -> int:
     rows.append(("Privilege", priv_cmd or "none (direct)", str(HOST_ROOT.name)))
     ui.kv_block(rows)
 
-    if direct_iface_obj is not None and _is_100m_or_slower(direct_iface_obj.media):
+    if direct_iface_obj is not None and is_slow_ethernet_media(direct_iface_obj.media):
         ui.warn(
             f"Adapter {host_iface} negotiated at {direct_iface_obj.media} (~11 MB/s max)",
             "Use a Gigabit USB 3.0 adapter + Cat5e/Cat6 cable for 80-112 MB/s uploads",
@@ -445,6 +441,8 @@ def run_host(args: argparse.Namespace) -> int:
         ui.section("PS5 Wired LAN Settings (Manual)")
         ui.sub(f"IP Address: {ps5_addr or direct_peer_hint}  ·  Subnet Mask: {host_mask}")
         ui.sub(f"Default Gateway: {host_ip}  ·  Primary DNS: {host_ip}  ·  Secondary DNS: 0.0.0.0")
+        if os_kind() == "windows":
+            ui.sub("Windows note: run as Administrator to auto-assign IP, and allow Node.js on Public networks if Firewall prompts")
 
     if args.dry_run:
         ui.blank()
@@ -460,7 +458,12 @@ def run_host(args: argparse.Namespace) -> int:
     if needs_direct_config:
         ui.section(f"Configuring direct LAN ({host_iface})")
         method, svc = configure_direct_interface(host_iface, host_ip, host_mask)
-        revert_hint = f'revert later: sudo networksetup -setdhcp "{svc}"' if svc else ""
+        if os_kind() == "windows" and svc:
+            revert_hint = f'revert later: netsh interface ipv4 set address name="{svc}" source=dhcp'
+        elif svc:
+            revert_hint = f'revert later: sudo networksetup -setdhcp "{svc}"'
+        else:
+            revert_hint = ""
         ui.ok(f"Configured {host_iface} -> {host_ip}/{host_mask} via {method}", revert_hint)
         dns_port, dns_reason = _select_host_port(
             "udp", host_ip, ports_cfg["dns"], args.dns_port, [5353, 5300, 5354, 5355], args.interactive

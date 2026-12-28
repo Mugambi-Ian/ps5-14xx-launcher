@@ -18,7 +18,11 @@ import urllib.request
 
 
 _VIRTUAL_IFACE_RE = re.compile(
-    r"^(docker|veth|br-|virbr|vmnet|vboxnet|utun|tun|tap|wg|tailscale|zt|ham|awdl|llw|bridge(?!1\d\d$)|lo|anpi|ap\d|vEthernet|WSL)",
+    r"^(docker|veth|br-|virbr|vmnet|vboxnet|utun|tun|tap|wg|tailscale|zt|ham|awdl|llw|bridge(?!1\d\d$)|lo|anpi|ap\d|vEthernet|WSL|Loopback|Npcap|Bluetooth)",
+    re.IGNORECASE,
+)
+_VIRTUAL_DESC_RE = re.compile(
+    r"(hyper-v|vmware|virtualbox|vbox|tap-windows|wintun|wireguard|tailscale|zerotier|loopback|npcap|vpn|virtual|bluetooth|teredo|isatap|6to4|wan miniport)",
     re.IGNORECASE,
 )
 _SHARING_IFACE_RE = re.compile(r"^bridge1\d\d$", re.IGNORECASE)
@@ -27,14 +31,18 @@ _PHYSICAL_IFACE_RE = re.compile(
     re.IGNORECASE,
 )
 _WIRED_MEDIA_RE = re.compile(
-    r"\b(10Gbase|5000base|2500Base|1000base|100base|10base|baseT|baseTX|Mb/s|Gb/s)\b",
+    r"\b(10Gbase|5000base|2500Base|1000base|100base|10base|baseT|baseTX|Mb/s|Gb/s|Mbps|Gbps)\b",
+    re.IGNORECASE,
+)
+_SLOW_WIRED_MEDIA_RE = re.compile(
+    r"(?<![0-9])(100|10)\s*(base[a-z0-9-]*|mb/s|mbps)\b",
     re.IGNORECASE,
 )
 _WIRED_NAME_RE = re.compile(
-    r"(ethernet|lan|usb|thunderbolt|gigabit|2\.5g|10/100|realtek|asix|ax88|rtl815|belkin|anker|ugreen|dock)",
+    r"(ethernet|lan|usb|thunderbolt|gigabit|gbe|2\.5g|10/100|realtek|asix|ax88|rtl815|belkin|anker|ugreen|dock|killer|marvell|broadcom|aqtion|tp-link)",
     re.IGNORECASE,
 )
-_WIFI_NAME_RE = re.compile(r"(wi-?fi|airport|wireless|wlan)", re.IGNORECASE)
+_WIFI_NAME_RE = re.compile(r"(wi-?fi|airport|wireless|wlan|802\.11)", re.IGNORECASE)
 
 DEFAULT_DIRECT_HOST_IP = "10.10.10.1"
 DEFAULT_DIRECT_NETMASK = "255.255.255.0"
@@ -84,11 +92,20 @@ def os_kind() -> str:
         return "macos"
     if sys_name == "linux":
         return "linux"
-    if sys_name == "windows":
+    if sys_name == "windows" or sys_name.startswith(("mingw", "msys", "cygwin")):
         return "windows"
     if "bsd" in sys_name:
         return "bsd"
     return sys_name or "unix"
+
+
+def is_slow_ethernet_media(media: str) -> bool:
+    """Return True if an Ethernet link negotiated at 100 Mbps or 10 Mbps (~11 MB/s ceiling)."""
+    return bool(media and _SLOW_WIRED_MEDIA_RE.search(media))
+
+
+def _find_powershell() -> str:
+    return shutil.which("pwsh") or shutil.which("powershell") or ""
 
 
 def is_valid_ipv4(addr: str) -> bool:
@@ -174,7 +191,8 @@ def detect_default_route() -> DefaultRoute:
             except OSError:
                 pass
     elif kind == "windows":
-        if shutil.which("powershell"):
+        ps_bin = _find_powershell()
+        if ps_bin:
             ps = (
                 '$r = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue '
                 '| Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1; '
@@ -182,7 +200,7 @@ def detect_default_route() -> DefaultRoute:
                 '-ErrorAction SilentlyContinue | Select-Object -First 1; '
                 'Write-Output ("{0}`t{1}`t{2}" -f $r.NextHop, $r.InterfaceAlias, $(if ($a) { $a.IPAddress } else { "" })) }'
             )
-            out = _run_cmd(["powershell", "-NoProfile", "-Command", ps]).strip()
+            out = _run_cmd([ps_bin, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=12.0).strip()
             if "\t" in out:
                 parts = out.splitlines()[0].split("\t")
                 gw = parts[0].strip()
@@ -276,6 +294,123 @@ def _classify_interface(
     if os_kind() == "macos" and iface == "en0" and not _WIRED_MEDIA_RE.search(media):
         return "wifi"
     return "unknown"
+
+
+def _classify_windows_adapter(
+    name: str,
+    desc: str,
+    media_type: str,
+    phys_media: str,
+    hardware_iface: str,
+    speed: str,
+    ip: str = "",
+) -> str:
+    combined = f"{name} {desc}".strip()
+    media_combined = f"{media_type} {phys_media}".lower()
+    if hardware_iface.lower() == "false":
+        return "virtual"
+    if _VIRTUAL_IFACE_RE.match(name) or _VIRTUAL_DESC_RE.search(combined):
+        return "virtual"
+    if ip:
+        try:
+            addr = ipaddress.IPv4Address(ip)
+            if ipaddress.IPv4Address("100.64.0.0") <= addr <= ipaddress.IPv4Address("100.127.255.255"):
+                return "virtual"
+        except ValueError:
+            pass
+    if "802.11" in media_combined or _WIFI_NAME_RE.search(combined):
+        return "wifi"
+    if "802.3" in media_combined or hardware_iface.lower() == "true":
+        return "wired"
+    return _classify_interface(name, hardware_name=combined, media=speed, ip=ip)
+
+
+def _parse_windows_adapter_rows(raw: str) -> list[dict[str, object]]:
+    """Parse tab-delimited Get-NetAdapter + Get-NetIPAddress rows emitted by PowerShell."""
+    rows: list[dict[str, object]] = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        parts = line.rstrip("\r\n").split("\t")
+        if len(parts) < 8:
+            continue
+        name, desc, status, speed, media_type, phys_media, hw_iface, addr_list = parts[:8]
+        addrs: list[tuple[str, str]] = []
+        for tok in addr_list.split(","):
+            tok = tok.strip()
+            if "/" not in tok:
+                continue
+            ip_part, prefix_part = tok.split("/", 1)
+            if is_valid_ipv4(ip_part) and prefix_part.isdigit():
+                prefix_i = int(prefix_part)
+                if 0 <= prefix_i <= 32:
+                    mask = str(ipaddress.IPv4Network(f"0.0.0.0/{prefix_i}").netmask)
+                    addrs.append((ip_part, mask))
+        rows.append(
+            {
+                "name": name.strip(),
+                "desc": desc.strip(),
+                "status": status.strip().lower(),
+                "speed": speed.strip(),
+                "media_type": media_type.strip(),
+                "phys_media": phys_media.strip(),
+                "hw_iface": hw_iface.strip(),
+                "addrs": addrs,
+            }
+        )
+    return rows
+
+
+def _windows_netsh_fallback() -> list[dict[str, object]]:
+    """Fast native fallback via `netsh` if PowerShell CIM modules are slow or restricted."""
+    if not shutil.which("netsh"):
+        return []
+    out_if = _run_cmd(["netsh", "interface", "ipv4", "show", "interfaces"], timeout=5.0)
+    connected: dict[str, bool] = {}
+    for line in out_if.splitlines():
+        m = re.match(r"^\s*\d+\s+\d+\s+\d+\s+(connected|disconnected)\s+(.+?)\s*$", line, re.IGNORECASE)
+        if m:
+            connected[m.group(2).strip()] = m.group(1).lower() == "connected"
+
+    out_addr = _run_cmd(["netsh", "interface", "ipv4", "show", "addresses"], timeout=5.0)
+    addr_map: dict[str, list[tuple[str, str]]] = {}
+    cur_name = ""
+    cur_ip = ""
+    for line in out_addr.splitlines():
+        m_hdr = re.match(r'^\s*Configuration for interface "([^"]+)"', line, re.IGNORECASE)
+        if m_hdr:
+            cur_name = m_hdr.group(1).strip()
+            cur_ip = ""
+            continue
+        if not cur_name:
+            continue
+        m_ip = re.search(r"IP Address:\s*(\d+\.\d+\.\d+\.\d+)", line, re.IGNORECASE)
+        if m_ip:
+            cur_ip = m_ip.group(1)
+            continue
+        m_mask = re.search(r"mask\s+(\d+\.\d+\.\d+\.\d+)", line, re.IGNORECASE)
+        if m_mask and cur_ip:
+            addr_map.setdefault(cur_name, []).append((cur_ip, m_mask.group(1)))
+            cur_ip = ""
+
+    rows: list[dict[str, object]] = []
+    for name in sorted(set(connected.keys()) | set(addr_map.keys())):
+        if "loopback" in name.lower():
+            continue
+        is_up = connected.get(name, bool(addr_map.get(name)))
+        rows.append(
+            {
+                "name": name,
+                "desc": name,
+                "status": "up" if is_up else "disconnected",
+                "speed": "",
+                "media_type": "",
+                "phys_media": "",
+                "hw_iface": "",
+                "addrs": addr_map.get(name, []),
+            }
+        )
+    return rows
 
 
 def _extract_media_summary(raw_media: str) -> str:
@@ -481,35 +616,65 @@ def list_host_interfaces(
                         hardware_name=hw_name,
                     )
 
-    elif kind == "windows" and shutil.which("powershell"):
-        ps = (
-            'Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | '
-            'Where-Object { $_.IPAddress -notlike "127.*" } | '
-            'ForEach-Object { '
-            '$ad = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; '
-            'Write-Output ("{0}`t{1}`t{2}`t{3}`t{4}`t{5}" -f $_.IPAddress, $_.InterfaceAlias, $_.PrefixLength, '
-            '$(if ($ad) { $ad.InterfaceDescription } else { "" }), '
-            '$(if ($ad) { $ad.LinkSpeed } else { "" }), '
-            '$(if ($ad) { $ad.Status } else { "Up" })) }'
-        )
-        for line in _run_cmd(["powershell", "-NoProfile", "-Command", ps]).splitlines():
-            parts = line.strip().split("\t")
-            if len(parts) >= 3 and parts[2].isdigit():
-                ip, iface, prefix = parts[0], parts[1], parts[2]
-                desc = parts[3] if len(parts) > 3 else ""
-                speed = parts[4] if len(parts) > 4 else ""
-                status = parts[5].lower() if len(parts) > 5 else "up"
-                mask = str(ipaddress.IPv4Network(f"0.0.0.0/{prefix}").netmask)
-                ik = _classify_interface(iface, hardware_name=f"{iface} {desc}", media=speed, ip=ip)
-                add(
-                    ip,
-                    iface,
-                    mask,
-                    iface_kind=ik,
-                    link_active=(status == "up"),
-                    media=speed,
-                    hardware_name=desc,
-                )
+    elif kind == "windows":
+        rows: list[dict[str, object]] = []
+        ps_bin = _find_powershell()
+        if ps_bin:
+            ps = (
+                '$ips = @{}; '
+                'Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | '
+                'Where-Object { $_.IPAddress -notlike "127.*" } | '
+                'ForEach-Object { '
+                '$idx = [int]$_.InterfaceIndex; '
+                'if (-not $ips.ContainsKey($idx)) { $ips[$idx] = @() }; '
+                '$ips[$idx] += ("{0}/{1}" -f $_.IPAddress, $_.PrefixLength) }; '
+                'Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { '
+                '$idx = [int]$_.ifIndex; '
+                '$addrList = if ($ips.ContainsKey($idx)) { $ips[$idx] -join "," } else { "" }; '
+                'Write-Output ("{0}`t{1}`t{2}`t{3}`t{4}`t{5}`t{6}`t{7}" -f '
+                '$_.Name, $_.InterfaceDescription, $_.Status, $_.LinkSpeed, '
+                '$_.MediaType, $_.PhysicalMediaType, $_.HardwareInterface, $addrList) }'
+            )
+            raw = _run_cmd([ps_bin, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=15.0)
+            rows = _parse_windows_adapter_rows(raw)
+        if not rows:
+            rows = _windows_netsh_fallback()
+
+        for row in rows:
+            iface = str(row["name"])
+            desc = str(row["desc"])
+            status = str(row["status"])
+            speed = str(row["speed"])
+            media_type = str(row["media_type"])
+            phys_media = str(row["phys_media"])
+            hw_iface = str(row["hw_iface"])
+            addrs: list[tuple[str, str]] = row["addrs"]  # type: ignore[assignment]
+            link_active = status == "up"
+
+            if addrs:
+                for ip, mask in addrs:
+                    ik = _classify_windows_adapter(iface, desc, media_type, phys_media, hw_iface, speed, ip=ip)
+                    add(
+                        ip,
+                        iface,
+                        mask,
+                        iface_kind=ik,
+                        link_active=link_active,
+                        media=speed,
+                        hardware_name=desc,
+                    )
+            elif include_unconfigured and link_active:
+                ik = _classify_windows_adapter(iface, desc, media_type, phys_media, hw_iface, speed)
+                if ik == "wired":
+                    add(
+                        "",
+                        iface,
+                        "255.255.255.0",
+                        iface_kind=ik,
+                        link_active=True,
+                        media=speed,
+                        hardware_name=desc,
+                    )
 
     # Fallback via primary UDP route socket if OS command was restricted or absent
     if not found:
@@ -586,7 +751,7 @@ def rank_host_ips(
         )
         is_virtual = c.kind == "virtual" or (c.kind == "unknown" and _VIRTUAL_IFACE_RE.match(c.iface)) or is_cgnat
 
-        if preferred_iface and c.iface == preferred_iface:
+        if preferred_iface and c.iface.lower() == preferred_iface.lower():
             score += 400
             reasons.append(f"selected interface ({c.iface})")
 
@@ -664,7 +829,7 @@ def list_direct_interfaces(route: DefaultRoute, last_host_ip: str = "", preferre
     direct = [
         c
         for c in ranked
-        if (preferred_iface and c.iface == preferred_iface)
+        if (preferred_iface and c.iface.lower() == preferred_iface.lower())
         or (c.kind in {"wired", "sharing"} and c.link_active)
     ]
     return direct
@@ -731,6 +896,38 @@ def configure_direct_interface(
             return f"ip addr ({iface})", ""
         raise RuntimeError("`ip` command not found to configure the direct LAN adapter.")
 
+    if kind == "windows":
+        if shutil.which("netsh"):
+            # Omitting gateway keeps Wi-Fi as the PC's default internet route.
+            cmd = [
+                "netsh",
+                "interface",
+                "ipv4",
+                "set",
+                "address",
+                f"name={iface}",
+                "source=static",
+                f"address={host_ip}",
+                f"mask={netmask}",
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode == 0:
+                for _ in range(15):
+                    for cur in list_host_interfaces(include_link_local=True):
+                        if cur.iface.lower() == iface.lower() and cur.ip == host_ip:
+                            return f"netsh ({iface})", iface
+                    time.sleep(0.25)
+                return f"netsh ({iface})", iface
+            err = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(
+                f"Failed to configure {iface} with {host_ip}/{prefix} ({err or 'requires Administrator'}).\n"
+                f'Re-run from an Administrator terminal, or run:\n'
+                f'  netsh interface ipv4 set address name="{iface}" source=static address={host_ip} mask={netmask}'
+            )
+        raise RuntimeError(
+            f"`netsh` was not found. Manually set {iface} to {host_ip} / {netmask} (no gateway) and re-run."
+        )
+
     raise RuntimeError(
         f"Automatic direct LAN IP configuration is not supported on {kind}. "
         f"Manually set {iface} to {host_ip} / {netmask} (no gateway) and re-run."
@@ -748,12 +945,15 @@ def list_system_dns_servers() -> list[str]:
         out = _run_cmd(["resolvectl", "dns"])
         for m in re.finditer(r"\b(\d+\.\d+\.\d+\.\d+)\b", out):
             found.append(m.group(1))
-    elif kind == "windows" and shutil.which("powershell"):
-        out = _run_cmd(
-            ["powershell", "-NoProfile", "-Command", "(Get-DnsClientServerAddress -AddressFamily IPv4).ServerAddresses"]
-        )
-        for line in out.splitlines():
-            found.append(line.strip())
+    elif kind == "windows":
+        ps_bin = _find_powershell()
+        if ps_bin:
+            out = _run_cmd(
+                [ps_bin, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "(Get-DnsClientServerAddress -AddressFamily IPv4).ServerAddresses"],
+                timeout=10.0,
+            )
+            for line in out.splitlines():
+                found.append(line.strip())
 
     resolv = Path("/etc/resolv.conf")
     if resolv.is_file():
