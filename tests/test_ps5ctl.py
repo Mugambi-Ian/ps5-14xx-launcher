@@ -19,15 +19,18 @@ from ps5ctl.elfldr import send_elf, verify_elf64_x86_64
 from ps5ctl.net import (
     DefaultRoute,
     HostInterface,
+    discover_ps5_across_interfaces,
     discover_ps5_candidates,
+    infer_direct_peer_ip,
     is_valid_ipv4,
     is_valid_port,
+    list_direct_interfaces,
     normalize_mac,
     rank_host_ips,
 )
 from ps5ctl.paths import FILTERED_HOST_JS, HOST_CERT, HOST_JS, HOST_ROOT, load_catalog
 from ps5ctl.services import HostSupervisor, detect_privilege_cmd, find_node
-from ps5ctl.transfer import TransferMeter, format_bytes, format_duration, normalize_ps5_path
+from ps5ctl.transfer import TransferMeter, _sort_files_lpt, format_bytes, format_duration, normalize_ps5_path
 from ps5ctl.ui import Console, sanitize, truncate, visible_len
 
 
@@ -104,6 +107,66 @@ class TestNetValidationAndInference(unittest.TestCase):
             ranked = rank_host_ips(route)
         self.assertEqual(ranked[0].ip, "192.168.8.35")
         self.assertGreater(ranked[0].score, ranked[1].score)
+
+    def test_direct_lan_ranking_prefers_wired_adapter_over_wifi(self) -> None:
+        from unittest.mock import patch
+
+        fake_ifaces = [
+            HostInterface("192.168.8.35", "en0", "255.255.255.0", "192.168.8.35/24", kind="wifi", hardware_name="Wi-Fi"),
+            HostInterface(
+                "10.10.10.1",
+                "en7",
+                "255.255.255.0",
+                "10.10.10.1/24",
+                kind="wired",
+                link_active=True,
+                media="1000baseT",
+                hardware_name="USB 10/100/1000 LAN",
+            ),
+            HostInterface("192.168.2.1", "bridge100", "255.255.255.0", "192.168.2.1/24", kind="sharing"),
+        ]
+        route = DefaultRoute(gateway="192.168.8.1", iface="en0", src_ip="192.168.8.35")
+        with patch("ps5ctl.net.list_host_interfaces", return_value=fake_ifaces):
+            direct = list_direct_interfaces(route)
+        self.assertEqual([d.iface for d in direct], ["en7", "bridge100"])
+        self.assertEqual(infer_direct_peer_ip("10.10.10.1", "255.255.255.0"), "10.10.10.2")
+        self.assertEqual(infer_direct_peer_ip("192.168.137.1", "255.255.255.0"), "192.168.137.2")
+
+    def test_multi_interface_discovery_prefers_direct_wired_ps5(self) -> None:
+        from unittest.mock import patch
+
+        cat = load_catalog()
+        sony_ouis = set(cat["sony_ouis"])
+        ifaces = [
+            HostInterface("192.168.8.35", "en0", "255.255.255.0", "192.168.8.35/24", kind="wifi"),
+            HostInterface("10.10.10.1", "en7", "255.255.255.0", "10.10.10.1/24", kind="wired", media="1000baseT"),
+        ]
+        arp = [
+            ("192.168.8.36", "28:0d:fc:11:22:33"),  # PS5 on Wi-Fi
+            ("10.10.10.2", "28:0d:fc:44:55:66"),    # PS5 on direct Gigabit Ethernet
+        ]
+        with patch("ps5ctl.net.read_arp_neighbors", return_value=arp):
+            cands = discover_ps5_across_interfaces(
+                ifaces,
+                upstream_ip="192.168.8.1",
+                sony_ouis=sony_ouis,
+                prefer_wired=True,
+                enable_probes=False,
+            )
+        self.assertEqual(cands[0].ip, "10.10.10.2")
+        self.assertEqual(cands[0].iface, "en7")
+        self.assertIn("direct en7", cands[0].reason)
+
+    def test_lpt_file_sorting_puts_largest_files_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p_small = Path(tmp) / "a_small.bin"
+            p_big = Path(tmp) / "z_big.bin"
+            p_mid = Path(tmp) / "m_mid.bin"
+            p_small.write_bytes(b"x" * 10)
+            p_mid.write_bytes(b"x" * 500)
+            p_big.write_bytes(b"x" * 5000)
+            ordered = _sort_files_lpt([p_small, p_mid, p_big])
+            self.assertEqual([p.name for p, _ in ordered], ["z_big.bin", "m_mid.bin", "a_small.bin"])
 
 
 class TestHomebrewAndElfValidation(unittest.TestCase):
@@ -308,10 +371,23 @@ class TestElNinoAutoloader(unittest.TestCase):
 
     def test_cli_parses_host_and_autoloader_flags(self) -> None:
         parser = build_parser()
-        host_args = parser.parse_args(["host", "--skip-autoloader", "--reinstall-autoloader", "--ftp-port", "2121"])
+        host_args = parser.parse_args(
+            ["host", "--direct", "--iface", "en7", "--offline", "--skip-autoloader", "--reinstall-autoloader", "--ftp-port", "2121"]
+        )
+        self.assertTrue(host_args.direct)
+        self.assertEqual(host_args.iface, "en7")
+        self.assertTrue(host_args.offline)
         self.assertTrue(host_args.skip_autoloader)
         self.assertTrue(host_args.reinstall_autoloader)
         self.assertEqual(host_args.ftp_port, 2121)
+
+        dump_args = parser.parse_args(["dump", "/tmp/a", "/data/homebrew", "--skip-existing"])
+        self.assertTrue(dump_args.skip_existing)
+        self.assertEqual(dump_args.workers, 6)
+
+        inst_args = parser.parse_args(["install", "/tmp/game.pkg", "--skip-existing", "--workers", "8"])
+        self.assertTrue(inst_args.skip_existing)
+        self.assertEqual(inst_args.workers, 8)
 
         auto_args = parser.parse_args(["autoloader", "--nanodns-only", "--reinstall", "--dry-run"])
         self.assertTrue(auto_args.nanodns_only)

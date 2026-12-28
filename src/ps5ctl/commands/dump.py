@@ -74,6 +74,7 @@ def run_dump(args: argparse.Namespace) -> int:
                 engine_url=args.engine_url,
                 ftp_port=args.ftp_port,
                 via=args.via,
+                skip_existing=getattr(args, "skip_existing", False),
                 on_progress=_file_prog,
             )
         meter.update(total_bytes, 1)
@@ -98,6 +99,7 @@ def run_dump(args: argparse.Namespace) -> int:
                 ftp_port=args.ftp_port,
                 via=args.via,
                 workers=args.workers,
+                skip_existing=getattr(args, "skip_existing", False),
                 on_progress=_dir_prog,
             )
         meter.update(total_bytes, file_count)

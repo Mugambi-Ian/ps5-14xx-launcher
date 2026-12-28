@@ -15,18 +15,30 @@ Requires **Python 3.9+** (stdlib only) and **Node.js >= 18.3** (for `ps5-14xx-ho
 ## Commands
 
 ```bash
-./ps5ctl host                       # Start DNS/HTTPS host + auto-load nanoDNS -> Kstuff -> nexHEN -> ShadowMountPlus -> ElNino Autoloader
-./ps5ctl host --interactive         # Manual Enter confirmation before each stage
-./ps5ctl host --dry-run             # Preview inferred Host IP, ports, and PS5 target
-./ps5ctl autoloader                 # Install eymenhuda ElNino Autoloader on PS5 home screen & sync /data/ps5_autoloader/autoload.txt
-./ps5ctl payload list               # Show cached payloads and SHA-256 status
-./ps5ctl payload send nanodns       # Send nanodns, kstuff, nexhen, shadowmount, autoloader, or any local .elf
-./ps5ctl dump <src> <ps5-dest>      # Upload a local file or folder to the PS5 (PS5Upload or FTP)
-./ps5ctl install <path>             # Install a .pkg, .zip, PPSA* title folder, or .elf
-./ps5ctl homebrew list              # Show configured homebrew projects
-./ps5ctl homebrew sync --workers 8  # Download & deploy homebrew via PS5Upload + ShadowMountPlus
-./ps5ctl doctor                     # Check Node, LAN IP/ports, PS5 discovery, and cached ELFs
+ps5ctl host                       # Start DNS/HTTPS host + auto-load nanoDNS -> Kstuff -> nexHEN -> ShadowMountPlus -> ElNino Autoloader
+ps5ctl host --direct              # Direct Ethernet (Mac/PC <-> PS5 via USB-LAN adapter; auto-configures 10.10.10.1/24, keeps Wi-Fi internet)
+ps5ctl host --direct --offline    # Direct Ethernet with no upstream DNS forwarding (fully offline host)
+ps5ctl host --interactive         # Manual Enter confirmation before each stage
+ps5ctl host --dry-run             # Preview inferred Host IP, ports, and PS5 target
+ps5ctl autoloader                 # Install eymenhuda ElNino Autoloader on PS5 home screen & sync /data/ps5_autoloader/autoload.txt
+ps5ctl payload list               # Show cached payloads and SHA-256 status
+ps5ctl payload send nanodns       # Send nanodns, kstuff, nexhen, shadowmount, autoloader, or any local .elf
+ps5ctl dump <src> <ps5-dest>      # Fast upload (PS5Upload AVA1 or parallel zero-copy FTP; --skip-existing to resume)
+ps5ctl install <path>             # Install a .pkg, .zip, PPSA* title folder, or .elf
+ps5ctl homebrew list              # Show configured homebrew projects
+ps5ctl homebrew sync --workers 8  # Download & deploy homebrew via PS5Upload + ShadowMountPlus
+ps5ctl doctor                     # Check Node, LAN/direct adapters & link speed, PS5 discovery, and cached ELFs
 ```
+
+### Direct Ethernet Mode (`MacBook <-> PS5`)
+
+Plug a **Gigabit USB-C/USB 3.0 Ethernet adapter** + **Cat5e/Cat6** cable directly between your MacBook and PS5, then run:
+
+```bash
+ps5ctl host --direct
+```
+
+`ps5ctl` detects the wired adapter, configures a dedicated `10.10.10.1/24` link without touching your Wi-Fi internet route, and prints the matching PS5 Manual Wired LAN settings (`IP: 10.10.10.2`, `Mask: 255.255.255.0`, `Gateway/DNS: 10.10.10.1`). Subsequent `ps5ctl dump`, `install`, `payload`, and `homebrew` commands automatically prefer the wired direct link over Wi-Fi.
 
 ## Layout
 

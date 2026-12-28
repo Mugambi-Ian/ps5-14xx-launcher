@@ -12,13 +12,20 @@ from ..downloads import ensure_payload
 from ..elfldr import send_elf
 from .autoloader import build_default_payload_plan, setup_elnino_autoloader
 from ..net import (
+    DEFAULT_DIRECT_HOST_IP,
+    DEFAULT_DIRECT_NETMASK,
+    HostInterface,
     check_host_port,
+    configure_direct_interface,
     detect_default_route,
     discover_ps5_candidates,
     find_free_port,
+    format_interface_tag,
+    infer_direct_peer_ip,
     infer_upstream_dns,
     is_valid_ipv4,
     is_valid_port,
+    list_direct_interfaces,
     os_kind,
     rank_host_ips,
     tcp_probe,
@@ -35,15 +42,90 @@ from ..services import (
 from ..ui import sanitize, ui
 
 
+def _is_100m_or_slower(media: str) -> bool:
+    low = (media or "").lower()
+    return any(tok in low for tok in ("100base", "10base", "100mb/s", "10mb/s"))
+
+
+def _select_direct_host_ip(
+    args: argparse.Namespace,
+    route,
+    state: dict[str, Any],
+) -> tuple[str, str, str, str, HostInterface, bool]:
+    """Select (and mark whether static config is needed) a direct wired Ethernet / sharing interface."""
+    preferred_iface = (getattr(args, "iface", None) or "").strip()
+    if args.ip and not is_valid_ipv4(args.ip):
+        raise ValueError(f"Invalid host IPv4: {args.ip}")
+
+    candidates = list_direct_interfaces(
+        route,
+        last_host_ip=str(state.get("host_ip", "")),
+        preferred_iface=preferred_iface,
+    )
+    if not candidates:
+        hint = (
+            f"Interface {preferred_iface!r} was not found or is inactive."
+            if preferred_iface
+            else "No active wired Ethernet / USB-LAN adapter detected."
+        )
+        raise ValueError(
+            f"{hint} Plug the Ethernet cable directly between your PS5 and USB-LAN adapter "
+            "(ensure PS5 is powered on so link is active), or pass --iface <enX>."
+        )
+
+    picked = candidates[0]
+    if args.interactive and len(candidates) > 1 and not preferred_iface:
+        ui.section("Direct wired LAN adapters")
+        for idx, c in enumerate(candidates, 1):
+            ip_label = c.cidr if c.ip else "unconfigured (will assign 10.10.10.1/24)"
+            tag = " (recommended)" if idx == 1 else ""
+            ui.sub(f"{idx}) {c.iface}  {format_interface_tag(c)}  [{ip_label}]{tag}")
+        choice = ui.prompt("Select direct LAN adapter [1]: ") or "1"
+        if choice.isdigit() and 1 <= int(choice) <= len(candidates):
+            picked = candidates[int(choice) - 1]
+        else:
+            raise ValueError(f"Invalid direct adapter selection: {choice}")
+
+    if args.ip:
+        target_ip = args.ip
+        target_mask = picked.netmask if (picked.ip == args.ip) else DEFAULT_DIRECT_NETMASK
+        needs_config = picked.ip != target_ip
+        reason = f"direct {format_interface_tag(picked)} (--ip)"
+        return target_ip, picked.iface, target_mask, reason, picked, needs_config
+
+    if picked.ip and not picked.is_link_local:
+        reason = f"direct {format_interface_tag(picked)}"
+        return picked.ip, picked.iface, picked.netmask, reason, picked, False
+
+    target_ip = DEFAULT_DIRECT_HOST_IP
+    target_mask = DEFAULT_DIRECT_NETMASK
+    reason = f"direct {format_interface_tag(picked)} (auto-static {target_ip}/24)"
+    return target_ip, picked.iface, target_mask, reason, picked, True
+
+
 def _select_host_ip(args: argparse.Namespace, route, state: dict[str, Any]) -> tuple[str, str, str, str]:
-    candidates = rank_host_ips(route, last_host_ip=str(state.get("host_ip", "")))
+    preferred_iface = (getattr(args, "iface", None) or "").strip()
+    candidates = rank_host_ips(
+        route,
+        last_host_ip=str(state.get("host_ip", "")),
+        preferred_iface=preferred_iface,
+    )
     if args.ip:
         if not is_valid_ipv4(args.ip):
             raise ValueError(f"Invalid host IPv4: {args.ip}")
         for c in candidates:
             if c.ip == args.ip:
                 return c.ip, c.iface, c.netmask, "provided via --ip"
-        return args.ip, "", "255.255.255.0", "provided via --ip"
+        return args.ip, preferred_iface, "255.255.255.0", "provided via --ip"
+
+    if preferred_iface:
+        for c in candidates:
+            if c.iface == preferred_iface:
+                return c.ip, c.iface, c.netmask, f"selected interface ({c.iface})"
+        raise ValueError(
+            f"Interface {preferred_iface!r} has no IPv4 address. "
+            f"Use `ps5ctl host --direct --iface {preferred_iface}` to auto-configure a static direct LAN IP."
+        )
 
     if not candidates:
         if not args.interactive:
@@ -60,7 +142,8 @@ def _select_host_ip(args: argparse.Namespace, route, state: dict[str, Any]) -> t
     ui.section("Host LAN IPv4 candidates")
     for idx, c in enumerate(candidates, 1):
         tag = " (recommended)" if idx == 1 else ""
-        ui.sub(f"{idx}) {c.ip}  {c.iface} ({c.cidr}) — {c.reason}{tag}")
+        link = format_interface_tag(c)
+        ui.sub(f"{idx}) {c.ip}  {c.iface} ({link}, {c.cidr}) — {c.reason}{tag}")
     choice = ui.prompt("Select host LAN IP [1] (or type IPv4): ") or "1"
     if is_valid_ipv4(choice):
         return choice, "", "255.255.255.0", "entered manually"
@@ -115,6 +198,7 @@ def _wait_for_elfldr(
     interactive: bool,
     poll_secs: float = 2.0,
     settle_secs: float = 6.0,
+    extra_probe_ips: list[str] | None = None,
 ) -> tuple[str, int]:
     if interactive:
         ui.prompt("Press Enter once the PS5 exploit finishes and elfldr is ready: ")
@@ -145,7 +229,14 @@ def _wait_for_elfldr(
 
             if not ps5_addr or tick % 5 == 4:
                 found = False
-                for cand in discover_ps5_candidates(host_ip, netmask, upstream, sony_ouis, shadowmount_port):
+                for cand in discover_ps5_candidates(
+                    host_ip,
+                    netmask,
+                    upstream,
+                    sony_ouis,
+                    shadowmount_port,
+                    extra_ips=extra_probe_ips,
+                ):
                     if 9021 in cand.open_ports or 9020 in cand.open_ports:
                         ps5_addr = cand.ip
                         elf_port = cand.elf_port
@@ -206,20 +297,44 @@ def run_host(args: argparse.Namespace) -> int:
     node_bin, node_ver = find_node()
     route = detect_default_route()
 
-    host_ip, host_iface, host_mask, ip_reason = _select_host_ip(args, route, state)
-    if args.upstream:
+    direct_mode = bool(getattr(args, "direct", False))
+    offline_mode = bool(getattr(args, "offline", False))
+    direct_iface_obj: HostInterface | None = None
+    needs_direct_config = False
+
+    if direct_mode:
+        host_ip, host_iface, host_mask, ip_reason, direct_iface_obj, needs_direct_config = _select_direct_host_ip(
+            args, route, state
+        )
+    else:
+        host_ip, host_iface, host_mask, ip_reason = _select_host_ip(args, route, state)
+
+    if offline_mode or (args.upstream and args.upstream.strip().lower() in {"none", "offline", "0.0.0.0"}):
+        upstream, upstream_reason = "none", "offline direct LAN (no upstream forwarding)"
+    elif args.upstream:
         if not is_valid_ipv4(args.upstream):
             raise ValueError(f"Invalid upstream DNS IPv4: {args.upstream}")
         upstream, upstream_reason = args.upstream, "CLI"
     else:
         upstream, upstream_reason = infer_upstream_dns(host_ip, route, last_upstream=str(state.get("upstream", "")))
 
-    dns_port, dns_reason = _select_host_port(
-        "udp", host_ip, ports_cfg["dns"], args.dns_port, [5353, 5300, 5354, 5355], args.interactive
-    )
-    https_port, https_reason = _select_host_port(
-        "tcp", host_ip, ports_cfg["https"], args.https_port, [8443, 4443, 8444, 9443], args.interactive
-    )
+    direct_peer_hint = infer_direct_peer_ip(host_ip, host_mask) if direct_mode else ""
+
+    if needs_direct_config:
+        # Interface does not hold `host_ip` yet; defer socket conflict check until after configuration.
+        dns_port = args.dns_port or ports_cfg["dns"]
+        https_port = args.https_port or ports_cfg["https"]
+        if not is_valid_port(dns_port) or not is_valid_port(https_port):
+            raise ValueError(f"Invalid DNS/HTTPS port: {dns_port}/{https_port}")
+        dns_reason = "pending direct IP config"
+        https_reason = "pending direct IP config"
+    else:
+        dns_port, dns_reason = _select_host_port(
+            "udp", host_ip, ports_cfg["dns"], args.dns_port, [5353, 5300, 5354, 5355], args.interactive
+        )
+        https_port, https_reason = _select_host_port(
+            "tcp", host_ip, ports_cfg["https"], args.https_port, [8443, 4443, 8444, 9443], args.interactive
+        )
 
     shadowmount_port = args.shadowmount_port
     if not is_valid_port(shadowmount_port):
@@ -231,41 +346,59 @@ def run_host(args: argparse.Namespace) -> int:
     elf_reason = "CLI" if args.elf_port else "elfldr default"
 
     if not args.host_only and not ps5_addr:
-        with ui.spinner(f"Scanning LAN ({host_ip}/{host_mask}) for PS5..."):
-            cands = discover_ps5_candidates(
-                host_ip, host_mask, upstream, sony_ouis, shadowmount_port, last_ps5_ip=str(state.get("ps5_ip", ""))
-            )
-        if cands and not args.interactive:
-            if cands[0].score >= 35:
-                ps5_addr = cands[0].ip
-                ps5_reason = cands[0].reason
-                if not args.elf_port:
-                    elf_port = cands[0].elf_port
-                    elf_reason = cands[0].elf_port_reason
-            else:
-                ps5_reason = "auto-detect when exploit runs"
-        elif cands and args.interactive:
-            ui.section("PS5 LAN candidates")
-            for idx, c in enumerate(cands, 1):
-                tag = " (recommended)" if idx == 1 and c.score >= 35 else ""
-                ui.sub(f"{idx}) {c.ip}:{c.elf_port} — {c.reason}{tag}")
-            prompt = "Select PS5 IP [1] (or type IPv4): " if cands[0].score >= 35 else "Pick number, enter IPv4, or Enter to auto-detect: "
-            choice = ui.prompt(prompt)
-            if not choice and cands[0].score >= 35:
-                choice = "1"
-            if is_valid_ipv4(choice):
-                ps5_addr, ps5_reason = choice, "manual"
-            elif choice.isdigit() and 1 <= int(choice) <= len(cands):
-                picked = cands[int(choice) - 1]
-                ps5_addr, ps5_reason = picked.ip, picked.reason
-                if not args.elf_port:
-                    elf_port, elf_reason = picked.elf_port, picked.elf_port_reason
-            elif not choice:
-                ps5_reason = "auto-detect when exploit runs"
-            else:
-                raise ValueError(f"Invalid PS5 selection: {choice}")
+        if needs_direct_config:
+            ps5_addr = direct_peer_hint
+            ps5_reason = "direct LAN peer (configure on PS5)"
         else:
-            ps5_reason = "auto-detect when exploit runs"
+            extra_ips = [direct_peer_hint] if direct_peer_hint else None
+            with ui.spinner(f"Scanning LAN ({host_ip}/{host_mask}) for PS5..."):
+                cands = discover_ps5_candidates(
+                    host_ip,
+                    host_mask,
+                    upstream,
+                    sony_ouis,
+                    shadowmount_port,
+                    last_ps5_ip=str(state.get("ps5_ip", "")),
+                    extra_ips=extra_ips,
+                )
+            if cands and not args.interactive:
+                if cands[0].score >= 35:
+                    ps5_addr = cands[0].ip
+                    ps5_reason = cands[0].reason
+                    if not args.elf_port:
+                        elf_port = cands[0].elf_port
+                        elf_reason = cands[0].elf_port_reason
+                elif direct_peer_hint:
+                    ps5_addr = direct_peer_hint
+                    ps5_reason = "direct LAN peer (waiting for PS5)"
+                else:
+                    ps5_reason = "auto-detect when exploit runs"
+            elif cands and args.interactive:
+                ui.section("PS5 LAN candidates")
+                for idx, c in enumerate(cands, 1):
+                    tag = " (recommended)" if idx == 1 and c.score >= 35 else ""
+                    ui.sub(f"{idx}) {c.ip}:{c.elf_port} — {c.reason}{tag}")
+                prompt = "Select PS5 IP [1] (or type IPv4): " if cands[0].score >= 35 else "Pick number, enter IPv4, or Enter to auto-detect: "
+                choice = ui.prompt(prompt)
+                if not choice and cands[0].score >= 35:
+                    choice = "1"
+                if is_valid_ipv4(choice):
+                    ps5_addr, ps5_reason = choice, "manual"
+                elif choice.isdigit() and 1 <= int(choice) <= len(cands):
+                    picked = cands[int(choice) - 1]
+                    ps5_addr, ps5_reason = picked.ip, picked.reason
+                    if not args.elf_port:
+                        elf_port, elf_reason = picked.elf_port, picked.elf_port_reason
+                elif not choice:
+                    ps5_addr = direct_peer_hint
+                    ps5_reason = "direct LAN peer" if direct_peer_hint else "auto-detect when exploit runs"
+                else:
+                    raise ValueError(f"Invalid PS5 selection: {choice}")
+            elif direct_peer_hint:
+                ps5_addr = direct_peer_hint
+                ps5_reason = "direct LAN peer (waiting for PS5)"
+            else:
+                ps5_reason = "auto-detect when exploit runs"
 
     if ps5_addr:
         if not is_valid_ipv4(ps5_addr):
@@ -278,18 +411,40 @@ def run_host(args: argparse.Namespace) -> int:
     priv_cmd = detect_privilege_cmd(dns_port, https_port, node_bin)
 
     port_note = dns_reason if dns_reason == https_reason else f"{dns_reason} / {https_reason}"
-    ui.header("ps5ctl host", f"{os_kind()} · Node {node_ver}")
+    mode_banner = f"{os_kind()} · direct LAN · Node {node_ver}" if direct_mode else f"{os_kind()} · Node {node_ver}"
+    ui.header("ps5ctl host", mode_banner)
     rows: list[tuple[str, str, str]] = [
         ("Host IP", f"{host_ip} ({host_iface})" if host_iface else host_ip, ip_reason),
         ("DNS / HTTPS", f"UDP {dns_port}, TCP {https_port}", port_note),
         ("Upstream DNS", upstream, upstream_reason),
     ]
+    if direct_iface_obj is not None:
+        link_state = format_interface_tag(direct_iface_obj)
+        if needs_direct_config:
+            link_state += f" -> will configure {host_ip}/{host_mask}"
+        rows.append(("Direct Link", f"{host_iface} ({link_state})", "Wi-Fi default route preserved"))
     if not args.host_only:
         rows.append(("PS5 Target", f"{ps5_addr or '<auto-detect>'}:{elf_port}", f"{ps5_reason} · {elf_reason}"))
         mode = "manual (--interactive)" if args.interactive else f"auto (Kstuff settle {args.kstuff_delay}s)"
         rows.append(("Progression", mode, f"ShadowMountPlus :{shadowmount_port}"))
     rows.append(("Privilege", priv_cmd or "none (direct)", str(HOST_ROOT.name)))
     ui.kv_block(rows)
+
+    if direct_iface_obj is not None and _is_100m_or_slower(direct_iface_obj.media):
+        ui.warn(
+            f"Adapter {host_iface} negotiated at {direct_iface_obj.media} (~11 MB/s max)",
+            "Use a Gigabit USB 3.0 adapter + Cat5e/Cat6 cable for 80-112 MB/s uploads",
+        )
+    if direct_iface_obj is not None and direct_iface_obj.kind == "sharing" and "conflict" in dns_reason:
+        ui.warn(
+            "macOS Internet Sharing occupies UDP 53 on bridge100",
+            "Disable Internet Sharing and re-run `ps5ctl host --direct` for clean static 10.10.10.1/24 hosting",
+        )
+
+    if direct_mode:
+        ui.section("PS5 Wired LAN Settings (Manual)")
+        ui.sub(f"IP Address: {ps5_addr or direct_peer_hint}  ·  Subnet Mask: {host_mask}")
+        ui.sub(f"Default Gateway: {host_ip}  ·  Primary DNS: {host_ip}  ·  Secondary DNS: 0.0.0.0")
 
     if args.dry_run:
         ui.blank()
@@ -302,7 +457,27 @@ def run_host(args: argparse.Namespace) -> int:
             ui.skip("Cancelled")
             return 0
 
-    save_state({"host_ip": host_ip, "upstream": upstream, "ps5_ip": ps5_addr, "elf_port": elf_port})
+    if needs_direct_config:
+        ui.section(f"Configuring direct LAN ({host_iface})")
+        method, svc = configure_direct_interface(host_iface, host_ip, host_mask)
+        revert_hint = f'revert later: sudo networksetup -setdhcp "{svc}"' if svc else ""
+        ui.ok(f"Configured {host_iface} -> {host_ip}/{host_mask} via {method}", revert_hint)
+        dns_port, dns_reason = _select_host_port(
+            "udp", host_ip, ports_cfg["dns"], args.dns_port, [5353, 5300, 5354, 5355], args.interactive
+        )
+        https_port, https_reason = _select_host_port(
+            "tcp", host_ip, ports_cfg["https"], args.https_port, [8443, 4443, 8444, 9443], args.interactive
+        )
+
+    save_state(
+        {
+            "host_ip": host_ip,
+            "upstream": upstream,
+            "ps5_ip": ps5_addr,
+            "elf_port": elf_port,
+            "direct_iface": host_iface if direct_mode else None,
+        }
+    )
 
     if not args.no_ps5upload:
         PS5UploadClient(args.engine_url).launch_if_installed()
@@ -366,6 +541,7 @@ def run_host(args: argparse.Namespace) -> int:
             ps5_addr, elf_port = _wait_for_elfldr(
                 supervisor, host_ip, host_mask, upstream, ps5_addr, elf_port,
                 shadowmount_port, sony_ouis, args.interactive,
+                extra_probe_ips=[direct_peer_hint] if direct_peer_hint else None,
             )
             save_state({"ps5_ip": ps5_addr, "elf_port": elf_port})
 

@@ -7,28 +7,17 @@ from pathlib import Path
 
 from ..downloads import ensure_payload, resolve_cached_payload, sha256_file
 from ..elfldr import send_elf, verify_elf64_x86_64
-from ..net import detect_default_route, discover_ps5_candidates, is_valid_ipv4, is_valid_port, rank_host_ips
+from ..net import is_valid_ipv4, is_valid_port
 from ..paths import load_catalog, load_state, save_state
+from ..transfer import resolve_ps5_ip
 from ..ui import ui
 
 
 def _resolve_target(args: argparse.Namespace, catalog: dict) -> tuple[str, int]:
     state = load_state()
-    ps5_ip = args.ps5_ip or str(state.get("ps5_ip", ""))
+    with ui.spinner("Discovering PS5 on LAN..."):
+        ps5_ip, _ = resolve_ps5_ip(args.ps5_ip, catalog)
     elf_port = args.elf_port or int(state.get("elf_port", catalog["ports"]["elfldr"]))
-
-    if not ps5_ip:
-        route = detect_default_route()
-        host_ips = rank_host_ips(route)
-        if host_ips:
-            with ui.spinner("Discovering PS5 on LAN..."):
-                cands = discover_ps5_candidates(
-                    host_ips[0].ip, host_ips[0].netmask, route.gateway, set(catalog["sony_ouis"])
-                )
-            if cands and cands[0].score >= 35:
-                ps5_ip = cands[0].ip
-                if not args.elf_port:
-                    elf_port = cands[0].elf_port
 
     if not ps5_ip or not is_valid_ipv4(ps5_ip):
         raise ValueError("Could not determine PS5 IPv4 address. Pass --ps5-ip <IPv4>.")

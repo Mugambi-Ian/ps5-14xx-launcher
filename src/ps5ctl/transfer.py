@@ -17,13 +17,23 @@ import time
 from typing import Any, Callable
 from zipfile import ZipFile
 
-from .net import detect_default_route, discover_ps5_candidates, is_valid_ipv4, rank_host_ips
+from .net import (
+    detect_default_route,
+    discover_ps5_across_interfaces,
+    is_valid_ipv4,
+    list_host_interfaces,
+)
 from .paths import DOWNLOADS_DIR, load_state, save_state
 from .services import PS5UploadClient
 
 
-def resolve_ps5_ip(cli_ip: str | None, catalog: dict[str, Any]) -> tuple[str, str]:
-    """Resolve PS5 IPv4 from CLI -> env -> LAN discovery -> saved session."""
+def resolve_ps5_ip(
+    cli_ip: str | None,
+    catalog: dict[str, Any],
+    *,
+    prefer_wired: bool = True,
+) -> tuple[str, str]:
+    """Resolve PS5 IPv4 from CLI -> env -> multi-interface discovery (wired preferred) -> saved session."""
     if cli_ip:
         if not is_valid_ipv4(cli_ip):
             raise ValueError(f"Invalid PS5 IPv4: {cli_ip}")
@@ -36,18 +46,22 @@ def resolve_ps5_ip(cli_ip: str | None, catalog: dict[str, Any]) -> tuple[str, st
 
     state = load_state()
     route = detect_default_route()
-    host_ips = rank_host_ips(route, last_host_ip=str(state.get("host_ip", "")))
-    if host_ips:
-        cands = discover_ps5_candidates(
-            host_ips[0].ip,
-            host_ips[0].netmask,
+    interfaces = list_host_interfaces(include_link_local=True)
+    if interfaces:
+        cands = discover_ps5_across_interfaces(
+            interfaces,
             route.gateway,
             set(catalog["sony_ouis"]),
             shadowmount_port=catalog["ports"]["shadowmount"],
             last_ps5_ip=str(state.get("ps5_ip", "")),
+            prefer_wired=prefer_wired,
         )
         if cands and cands[0].score >= 35:
-            save_state({"ps5_ip": cands[0].ip})
+            updates: dict[str, Any] = {"ps5_ip": cands[0].ip}
+            if cands[0].iface_kind in {"wired", "sharing"} and cands[0].host_ip:
+                updates["host_ip"] = cands[0].host_ip
+                updates["direct_iface"] = cands[0].iface
+            save_state(updates)
             return cands[0].ip, cands[0].reason
 
     if state.get("ps5_ip") and is_valid_ipv4(str(state["ps5_ip"])):
@@ -240,20 +254,60 @@ def _ftp_ensure_dir(ftp: ftplib.FTP, remote_dir: str, created: set[str]) -> None
         created.add(cur)
 
 
-_FTP_BLOCKSIZE = 512 * 1024  # 512 KB chunks for fast LAN throughput
-_FTP_SNDBUF = 1024 * 1024    # 1 MB TCP send buffer
+_FTP_BLOCKSIZE = 2 * 1024 * 1024  # 2 MB chunks to saturate Gigabit / 2.5GbE LAN
+_FTP_SNDBUF_CANDIDATES = (4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024)
+_FTP_MAX_WORKERS = 16
+_FTP_TRANSIENT_ERRORS = (
+    EOFError,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    TimeoutError,
+    socket.timeout,
+    ftplib.error_temp,
+)
+
+
+def _tune_data_socket(conn: socket.socket) -> None:
+    try:
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    for size in _FTP_SNDBUF_CANDIDATES:
+        try:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, size)
+            break
+        except OSError:
+            continue
+    if hasattr(socket, "IP_TOS"):
+        try:
+            conn.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x08)  # IPTOS_THROUGHPUT
+        except OSError:
+            pass
 
 
 def _open_tuned_ftp(host: str, port: int) -> ftplib.FTP:
     ftp = ftplib.FTP()
-    ftp.connect(host, port, timeout=15)
+    ftp.connect(host, port, timeout=20)
     if ftp.sock is not None:
         try:
             ftp.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
     ftp.login()
+    # Set binary mode once per session instead of repeating TYPE I on every file.
+    ftp.voidcmd("TYPE I")
     return ftp
+
+
+def _close_ftp_quiet(ftp: ftplib.FTP) -> None:
+    try:
+        ftp.quit()
+    except Exception:
+        try:
+            ftp.close()
+        except Exception:
+            pass
 
 
 def _stor_binary_tuned(
@@ -262,20 +316,39 @@ def _stor_binary_tuned(
     local_file: Path,
     on_chunk: Callable[[int], None] | None = None,
 ) -> None:
-    ftp.voidcmd("TYPE I")
+    file_size = local_file.stat().st_size
     with ftp.transfercmd(f"STOR {remote_file}") as conn:
-        try:
-            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, _FTP_SNDBUF)
-        except OSError:
-            pass
+        _tune_data_socket(conn)
         with local_file.open("rb") as f:
-            while True:
-                buf = f.read(_FTP_BLOCKSIZE)
-                if not buf:
-                    break
-                conn.sendall(buf)
-                if on_chunk:
-                    on_chunk(len(buf))
+            if file_size == 0:
+                pass
+            else:
+                use_sendfile = hasattr(conn, "sendfile") and hasattr(os, "sendfile")
+                offset = 0
+                if use_sendfile:
+                    try:
+                        while offset < file_size:
+                            chunk = min(_FTP_BLOCKSIZE, file_size - offset)
+                            sent = conn.sendfile(f, offset=offset, count=chunk)
+                            if sent <= 0:
+                                break
+                            offset += sent
+                            if on_chunk:
+                                on_chunk(sent)
+                    except _FTP_TRANSIENT_ERRORS:
+                        raise
+                    except (OSError, AttributeError, ValueError):
+                        # Fallback to buffered userspace read/sendall from current offset.
+                        f.seek(offset)
+                        use_sendfile = False
+                if not use_sendfile:
+                    while True:
+                        buf = f.read(_FTP_BLOCKSIZE)
+                        if not buf:
+                            break
+                        conn.sendall(buf)
+                        if on_chunk:
+                            on_chunk(len(buf))
     ftp.voidresp()
 
 
@@ -288,7 +361,6 @@ def ftp_file_size(ftp: ftplib.FTP, remote_file: str) -> int | None:
     """Return remote file byte size over FTP, or None if missing/unavailable."""
     norm = normalize_ps5_path(remote_file)
     try:
-        ftp.voidcmd("TYPE I")
         size = ftp.size(norm)
         return int(size) if size is not None else None
     except ftplib.all_errors:
@@ -317,30 +389,45 @@ def upload_file_ftp(
     port: int,
     local_file: Path,
     remote_file: str,
+    skip_existing: bool = False,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> int:
     remote_norm = normalize_ps5_path(remote_file)
     remote_parent = remote_norm.rsplit("/", 1)[0] or "/"
     total = local_file.stat().st_size
-    sent = 0
 
-    ftp = _open_tuned_ftp(host, port)
-    try:
-        _ftp_ensure_dir(ftp, remote_parent, set())
-
-        def _on_chunk(n: int) -> None:
-            nonlocal sent
-            sent += n
-            if on_progress:
-                on_progress(sent, total)
-
-        _stor_binary_tuned(ftp, remote_norm, local_file, on_chunk=_on_chunk)
-    finally:
+    for attempt in range(3):
+        sent = 0
+        ftp = _open_tuned_ftp(host, port)
         try:
-            ftp.quit()
-        except Exception:
-            ftp.close()
+            _ftp_ensure_dir(ftp, remote_parent, set())
+            if skip_existing and ftp_file_size(ftp, remote_norm) == total:
+                if on_progress:
+                    on_progress(total, total)
+                return total
+
+            def _on_chunk(n: int) -> None:
+                nonlocal sent
+                sent += n
+                if on_progress:
+                    on_progress(sent, total)
+
+            _stor_binary_tuned(ftp, remote_norm, local_file, on_chunk=_on_chunk)
+            return total
+        except _FTP_TRANSIENT_ERRORS:
+            if attempt >= 2:
+                raise
+            time.sleep(0.35 * (attempt + 1))
+        finally:
+            _close_ftp_quiet(ftp)
     return total
+
+
+def _sort_files_lpt(files: list[Path]) -> list[tuple[Path, int]]:
+    """Sort files largest-first (Longest Processing Time) so big files don't tail on 1 worker."""
+    sized = [(p, p.stat().st_size) for p in files]
+    sized.sort(key=lambda item: (-item[1], item[0].as_posix()))
+    return sized
 
 
 def upload_dir_ftp(
@@ -348,18 +435,20 @@ def upload_dir_ftp(
     port: int,
     local_dir: Path,
     remote_dir: str,
-    workers: int = 4,
+    workers: int = 6,
+    skip_existing: bool = False,
     on_progress: Callable[[int, int, int, int], None] | None = None,
 ) -> tuple[int, int]:
-    """Upload a directory over parallel tuned FTP connections. Returns (files_sent, bytes_sent)."""
+    """Upload a directory over parallel zero-copy FTP connections. Returns (files_sent, bytes_sent)."""
     remote_root = normalize_ps5_path(remote_dir)
-    all_files = [p for p in sorted(local_dir.rglob("*")) if p.is_file()]
-    total_files = len(all_files)
-    total_bytes = sum(p.stat().st_size for p in all_files)
+    all_files = [p for p in local_dir.rglob("*") if p.is_file()]
+    sized_files = _sort_files_lpt(all_files)
+    total_files = len(sized_files)
+    total_bytes = sum(sz for _, sz in sized_files)
 
     # 1. Pre-create all unique remote directories once on a single control connection.
     unique_dirs = {remote_root}
-    for p in all_files:
+    for p, _ in sized_files:
         rel_parent = p.relative_to(local_dir).parent.as_posix()
         if rel_parent and rel_parent != ".":
             unique_dirs.add(f"{remote_root}/{rel_parent}")
@@ -370,20 +459,17 @@ def upload_dir_ftp(
         for d in sorted(unique_dirs):
             _ftp_ensure_dir(prep_ftp, d, created)
     finally:
-        try:
-            prep_ftp.quit()
-        except Exception:
-            prep_ftp.close()
+        _close_ftp_quiet(prep_ftp)
 
     if total_files == 0:
         return 0, 0
 
-    # 2. Fan out file uploads across N persistent FTP workers (with safe concurrency cap).
-    num_workers = max(1, min(workers, total_files, 8))
-    work_q: Queue[tuple[Path, str]] = Queue()
-    for p in all_files:
+    # 2. Fan out file uploads (largest first) across N persistent zero-copy FTP workers.
+    num_workers = max(1, min(workers, total_files, _FTP_MAX_WORKERS))
+    work_q: Queue[tuple[Path, str, int]] = Queue()
+    for p, sz in sized_files:
         rel = p.relative_to(local_dir).as_posix()
-        work_q.put((p, f"{remote_root}/{rel}"))
+        work_q.put((p, f"{remote_root}/{rel}", sz))
 
     prog_lock = threading.Lock()
     sent_files = 0
@@ -395,27 +481,49 @@ def upload_dir_ftp(
         try:
             while True:
                 try:
-                    local_path, remote_path = work_q.get_nowait()
+                    local_path, remote_path, file_size = work_q.get_nowait()
                 except Empty:
                     break
 
-                def _on_chunk(n: int) -> None:
-                    nonlocal sent_bytes
+                if skip_existing and ftp_file_size(ftp, remote_path) == file_size:
                     with prog_lock:
-                        sent_bytes += n
+                        sent_bytes += file_size
+                        sent_files += 1
                         if on_progress:
                             on_progress(sent_files, total_files, sent_bytes, total_bytes)
+                    continue
 
-                _stor_binary_tuned(ftp, remote_path, local_path, on_chunk=_on_chunk)
+                for attempt in range(3):
+                    file_sent = 0
+
+                    def _on_chunk(n: int) -> None:
+                        nonlocal sent_bytes, file_sent
+                        file_sent += n
+                        with prog_lock:
+                            sent_bytes += n
+                            if on_progress:
+                                on_progress(sent_files, total_files, sent_bytes, total_bytes)
+
+                    try:
+                        _stor_binary_tuned(ftp, remote_path, local_path, on_chunk=_on_chunk)
+                        break
+                    except _FTP_TRANSIENT_ERRORS:
+                        # Roll back partial byte count before retrying on a fresh connection.
+                        if file_sent:
+                            with prog_lock:
+                                sent_bytes = max(0, sent_bytes - file_sent)
+                        _close_ftp_quiet(ftp)
+                        if attempt >= 2:
+                            raise
+                        time.sleep(0.35 * (attempt + 1))
+                        ftp = _open_tuned_ftp(host, port)
+
                 with prog_lock:
                     sent_files += 1
                     if on_progress:
                         on_progress(sent_files, total_files, sent_bytes, total_bytes)
         finally:
-            try:
-                ftp.quit()
-            except Exception:
-                ftp.close()
+            _close_ftp_quiet(ftp)
 
     with ThreadPoolExecutor(max_workers=num_workers) as pool:
         futs = [pool.submit(_worker) for _ in range(num_workers)]
@@ -432,16 +540,20 @@ def upload_file(
     engine_url: str,
     ftp_port: int = 2121,
     via: str = "auto",
+    skip_existing: bool = False,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[str, str | None]:
-    """Upload a single file via PS5Upload AVA1 (preferred, with auto-helper) or tuned FTP."""
+    """Upload a single file via PS5Upload AVA1 (preferred, with auto-helper) or zero-copy tuned FTP."""
     remote_norm = normalize_ps5_path(remote_file)
     total = local_file.stat().st_size
     fallback_note: str | None = None
 
     if via in {"auto", "ps5upload"}:
         client = PS5UploadClient(engine_url)
-        if client.is_ready():
+        ready = client.is_ready()
+        if not ready and via == "ps5upload":
+            ready = client.launch_if_installed()
+        if ready:
             try:
                 def _job_prog(_df: int, _tf: int, db: int, tb: int) -> None:
                     if on_progress:
@@ -452,14 +564,21 @@ def upload_file(
             except Exception as exc:
                 if via == "ps5upload":
                     raise
-                fallback_note = f"PS5Upload unavailable ({exc}); fell back to FTP :{ftp_port}"
+                fallback_note = f"PS5Upload unavailable ({exc}); fell back to zero-copy FTP :{ftp_port}"
         elif via == "ps5upload":
             raise RuntimeError(f"PS5Upload engine is not reachable at {engine_url}")
         else:
-            fallback_note = f"PS5Upload engine not running; using tuned FTP :{ftp_port}"
+            fallback_note = f"PS5Upload engine not running; using zero-copy FTP :{ftp_port}"
 
-    upload_file_ftp(ps5_ip, ftp_port, local_file, remote_norm, on_progress=on_progress)
-    return f"FTP :{ftp_port}", fallback_note
+    upload_file_ftp(
+        ps5_ip,
+        ftp_port,
+        local_file,
+        remote_norm,
+        skip_existing=skip_existing,
+        on_progress=on_progress,
+    )
+    return f"FTP :{ftp_port} (zero-copy)", fallback_note
 
 
 def upload_directory(
@@ -469,27 +588,45 @@ def upload_directory(
     engine_url: str,
     ftp_port: int = 2121,
     via: str = "auto",
-    workers: int = 4,
+    workers: int = 6,
+    skip_existing: bool = False,
     on_progress: Callable[[int, int, int, int], None] | None = None,
 ) -> tuple[str, str | None]:
-    """Upload a directory via PS5Upload AVA1 (preferred, with auto-helper) or parallel FTP."""
+    """Upload a directory via PS5Upload AVA1 (preferred, with auto-helper) or parallel zero-copy FTP."""
     remote_norm = normalize_ps5_path(remote_dir)
     fallback_note: str | None = None
 
     if via in {"auto", "ps5upload"}:
         client = PS5UploadClient(engine_url)
-        if client.is_ready():
+        ready = client.is_ready()
+        if not ready and via == "ps5upload":
+            ready = client.launch_if_installed()
+        if ready:
             try:
-                client.upload_dir(ps5_ip, local_dir, remote_norm, on_progress=on_progress)
+                client.upload_dir(
+                    ps5_ip,
+                    local_dir,
+                    remote_norm,
+                    skip_existing=True if (skip_existing or via == "auto") else False,
+                    on_progress=on_progress,
+                )
                 return "PS5Upload (AVA1)", None
             except Exception as exc:
                 if via == "ps5upload":
                     raise
-                fallback_note = f"PS5Upload unavailable ({exc}); fell back to parallel FTP :{ftp_port} ({workers} workers)"
+                fallback_note = f"PS5Upload unavailable ({exc}); fell back to parallel FTP :{ftp_port} ({workers}w)"
         elif via == "ps5upload":
             raise RuntimeError(f"PS5Upload engine is not reachable at {engine_url}")
         else:
-            fallback_note = f"PS5Upload engine not running; using parallel FTP :{ftp_port} ({workers} workers)"
+            fallback_note = f"PS5Upload engine not running; using parallel zero-copy FTP :{ftp_port} ({workers}w)"
 
-    upload_dir_ftp(ps5_ip, ftp_port, local_dir, remote_norm, workers=workers, on_progress=on_progress)
-    return f"FTP :{ftp_port} ({workers}w)", fallback_note
+    upload_dir_ftp(
+        ps5_ip,
+        ftp_port,
+        local_dir,
+        remote_norm,
+        workers=workers,
+        skip_existing=skip_existing,
+        on_progress=on_progress,
+    )
+    return f"FTP :{ftp_port} ({workers}w · zero-copy)", fallback_note

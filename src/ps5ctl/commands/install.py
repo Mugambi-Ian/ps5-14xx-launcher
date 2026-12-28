@@ -131,7 +131,14 @@ def run_install(args: argparse.Namespace) -> int:
                 if meter.should_emit():
                     sp.update(meter.format_status(target.name, rate, eta, show_files=False))
 
-            upload_file_ftp(ps5_ip, args.ftp_port, target, remote_pkg, on_progress=_prog)
+            upload_file_ftp(
+                ps5_ip,
+                args.ftp_port,
+                target,
+                remote_pkg,
+                skip_existing=getattr(args, "skip_existing", False),
+                on_progress=_prog,
+            )
         meter.update(total_bytes, 1)
         ui.ok(
             f"Staged {target.name} ({format_bytes(total_bytes)} in {meter.format_summary()})",
@@ -155,7 +162,15 @@ def run_install(args: argparse.Namespace) -> int:
                     sp.update(meter.format_status(title_id, rate, eta, show_files=True))
 
             transport, note = upload_directory(
-                target, remote_dir, ps5_ip, args.engine_url, ftp_port=args.ftp_port, via=args.via, workers=args.workers, on_progress=_dir_prog
+                target,
+                remote_dir,
+                ps5_ip,
+                args.engine_url,
+                ftp_port=args.ftp_port,
+                via=args.via,
+                workers=args.workers,
+                skip_existing=getattr(args, "skip_existing", False),
+                on_progress=_dir_prog,
             )
         meter.update(total_bytes, file_count)
         if note:
@@ -192,7 +207,15 @@ def run_install(args: argparse.Namespace) -> int:
                         sp.update(meter.format_status(title_id, rate, eta, show_files=True))
 
                 transport, note = upload_directory(
-                    extracted, remote_dir, ps5_ip, args.engine_url, ftp_port=args.ftp_port, via=args.via, workers=args.workers, on_progress=_zip_prog
+                    extracted,
+                    remote_dir,
+                    ps5_ip,
+                    args.engine_url,
+                    ftp_port=args.ftp_port,
+                    via=args.via,
+                    workers=args.workers,
+                    skip_existing=getattr(args, "skip_existing", False),
+                    on_progress=_zip_prog,
                 )
             meter.update(b_tot, f_cnt)
             if note:

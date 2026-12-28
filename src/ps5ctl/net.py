@@ -18,13 +18,27 @@ import urllib.request
 
 
 _VIRTUAL_IFACE_RE = re.compile(
-    r"^(docker|veth|br-|virbr|vmnet|vboxnet|utun|tun|tap|wg|tailscale|zt|ham|awdl|llw|bridge|lo|anpi|ap\d|vEthernet|WSL)",
+    r"^(docker|veth|br-|virbr|vmnet|vboxnet|utun|tun|tap|wg|tailscale|zt|ham|awdl|llw|bridge(?!1\d\d$)|lo|anpi|ap\d|vEthernet|WSL)",
     re.IGNORECASE,
 )
+_SHARING_IFACE_RE = re.compile(r"^bridge1\d\d$", re.IGNORECASE)
 _PHYSICAL_IFACE_RE = re.compile(
-    r"^(en\d+|eth\d+|eno\d+|enp\d+|wlan\d+|wlp\d+|wi-?fi|ethernet)",
+    r"^(en\d+|eth\d+|eno\d+|enp\d+|ens\d+|wlan\d+|wlp\d+|wi-?fi|ethernet)",
     re.IGNORECASE,
 )
+_WIRED_MEDIA_RE = re.compile(
+    r"\b(10Gbase|5000base|2500Base|1000base|100base|10base|baseT|baseTX|Mb/s|Gb/s)\b",
+    re.IGNORECASE,
+)
+_WIRED_NAME_RE = re.compile(
+    r"(ethernet|lan|usb|thunderbolt|gigabit|2\.5g|10/100|realtek|asix|ax88|rtl815|belkin|anker|ugreen|dock)",
+    re.IGNORECASE,
+)
+_WIFI_NAME_RE = re.compile(r"(wi-?fi|airport|wireless|wlan)", re.IGNORECASE)
+
+DEFAULT_DIRECT_HOST_IP = "10.10.10.1"
+DEFAULT_DIRECT_NETMASK = "255.255.255.0"
+DEFAULT_DIRECT_PS5_IP = "10.10.10.2"
 
 
 @dataclass
@@ -35,6 +49,11 @@ class HostInterface:
     cidr: str
     score: int = 0
     reason: str = ""
+    kind: str = "unknown"  # "wired", "wifi", "sharing", "virtual", "unknown"
+    link_active: bool = True
+    media: str = ""
+    hardware_name: str = ""
+    is_link_local: bool = False
 
 
 @dataclass
@@ -53,6 +72,10 @@ class PS5Candidate:
     reason: str
     mac: str = ""
     open_ports: set[int] = field(default_factory=set)
+    iface: str = ""
+    iface_kind: str = ""
+    media: str = ""
+    host_ip: str = ""
 
 
 def os_kind() -> str:
@@ -184,59 +207,309 @@ def _hex_mask_to_dotted(raw: str) -> str:
     return "255.255.255.0"
 
 
-def list_host_interfaces() -> list[HostInterface]:
-    """Enumerate active non-loopback IPv4 interfaces cross-platform."""
+def _macos_hardware_ports() -> dict[str, str]:
+    """Return {device: hardware_port_name} on macOS via networksetup (empty if restricted)."""
+    if os_kind() != "macos" or not shutil.which("networksetup"):
+        return {}
+    out = _run_cmd(["networksetup", "-listallhardwareports"], timeout=4.0)
+    mapping: dict[str, str] = {}
+    cur_port = ""
+    for line in out.splitlines():
+        m_port = re.match(r"^\s*Hardware Port:\s*(.+?)\s*$", line)
+        if m_port:
+            cur_port = m_port.group(1)
+            continue
+        m_dev = re.match(r"^\s*Device:\s*(\S+)\s*$", line)
+        if m_dev and cur_port:
+            mapping[m_dev.group(1)] = cur_port
+            cur_port = ""
+    return mapping
+
+
+def _macos_network_service_for_device(device: str) -> str:
+    """Return the macOS Network Service name bound to `device` (e.g. 'USB 10/100/1000 LAN'), or ''."""
+    if os_kind() != "macos" or not shutil.which("networksetup"):
+        return ""
+    out = _run_cmd(["networksetup", "-listnetworkserviceorder"], timeout=4.0)
+    cur_service = ""
+    for line in out.splitlines():
+        m_svc = re.match(r"^\(\d+\)\s+(.+?)\s*$", line)
+        if m_svc:
+            cur_service = m_svc.group(1).lstrip("*").strip()
+            continue
+        m_dev = re.search(r"Device:\s*([A-Za-z0-9_.:-]+)\)", line)
+        if m_dev and m_dev.group(1) == device and cur_service:
+            return cur_service
+    return ""
+
+
+def _classify_interface(
+    iface: str,
+    *,
+    hardware_name: str = "",
+    media: str = "",
+    ip: str = "",
+    is_thunderbolt_member: bool = False,
+) -> str:
+    if _SHARING_IFACE_RE.match(iface):
+        return "sharing"
+    if _VIRTUAL_IFACE_RE.match(iface) or is_thunderbolt_member:
+        return "virtual"
+    if ip:
+        try:
+            addr = ipaddress.IPv4Address(ip)
+            if ipaddress.IPv4Address("100.64.0.0") <= addr <= ipaddress.IPv4Address("100.127.255.255"):
+                return "virtual"
+        except ValueError:
+            pass
+    if hardware_name:
+        if _WIFI_NAME_RE.search(hardware_name):
+            return "wifi"
+        if _WIRED_NAME_RE.search(hardware_name):
+            return "wired"
+    if media and _WIRED_MEDIA_RE.search(media):
+        return "wired"
+    if re.match(r"^(wlan\d+|wlp\d+|wi-?fi)", iface, re.IGNORECASE):
+        return "wifi"
+    if re.match(r"^(eth\d+|eno\d+|enp\d+|ens\d+|ethernet)", iface, re.IGNORECASE):
+        return "wired"
+    if os_kind() == "macos" and iface == "en0" and not _WIRED_MEDIA_RE.search(media):
+        return "wifi"
+    return "unknown"
+
+
+def _extract_media_summary(raw_media: str) -> str:
+    m_paren = re.search(r"\(([^)]+)\)", raw_media)
+    if m_paren:
+        token = m_paren.group(1).split()[0].strip()
+        if token and token.lower() != "none":
+            return token
+    cleaned = raw_media.strip()
+    if cleaned.lower() in {"none", "<unknown type>", "autoselect"}:
+        return ""
+    return cleaned.split()[0]
+
+
+def list_host_interfaces(
+    *,
+    include_link_local: bool = False,
+    include_unconfigured: bool = False,
+) -> list[HostInterface]:
+    """Enumerate active non-loopback IPv4 interfaces cross-platform (optionally link-local/unconfigured wired)."""
     kind = os_kind()
     found: list[HostInterface] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
 
-    def add(ip: str, iface: str, mask: str) -> None:
-        if not is_valid_ipv4(ip) or ip.startswith("127.") or ip.startswith("169.254.") or ip in seen:
-            return
-        seen.add(ip)
-        try:
-            net = ipaddress.IPv4Interface(f"{ip}/{mask}")
-            cidr = str(net)
-            netmask = str(net.netmask)
-        except ValueError:
-            cidr = f"{ip}/24"
+    def add(
+        ip: str,
+        iface: str,
+        mask: str,
+        *,
+        iface_kind: str = "unknown",
+        link_active: bool = True,
+        media: str = "",
+        hardware_name: str = "",
+    ) -> None:
+        if ip:
+            if not is_valid_ipv4(ip) or ip.startswith("127."):
+                return
+            is_ll = ip.startswith("169.254.")
+            if is_ll and not include_link_local:
+                return
+            key = (iface, ip)
+            if key in seen:
+                return
+            seen.add(key)
+            try:
+                net = ipaddress.IPv4Interface(f"{ip}/{mask}")
+                cidr = str(net)
+                netmask = str(net.netmask)
+            except ValueError:
+                cidr = f"{ip}/24"
+                netmask = "255.255.255.0"
+        else:
+            if not include_unconfigured:
+                return
+            is_ll = False
+            key = (iface, "")
+            if key in seen:
+                return
+            seen.add(key)
+            cidr = ""
             netmask = "255.255.255.0"
-        found.append(HostInterface(ip=ip, iface=iface, netmask=netmask, cidr=cidr))
+
+        found.append(
+            HostInterface(
+                ip=ip,
+                iface=iface,
+                netmask=netmask,
+                cidr=cidr,
+                kind=iface_kind,
+                link_active=link_active,
+                media=media,
+                hardware_name=hardware_name,
+                is_link_local=is_ll,
+            )
+        )
 
     if kind == "linux" and shutil.which("ip"):
+        iface_ips: dict[str, list[tuple[str, str]]] = {}
         out = _run_cmd(["ip", "-4", "-o", "addr", "show", "up"])
         for line in out.splitlines():
             m = re.match(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)", line)
             if m:
                 iface, ip, prefix = m.group(1), m.group(2), m.group(3)
                 mask = str(ipaddress.IPv4Network(f"0.0.0.0/{prefix}").netmask)
-                add(ip, iface, mask)
+                iface_ips.setdefault(iface, []).append((ip, mask))
+
+        sys_net = Path("/sys/class/net")
+        all_ifaces = set(iface_ips.keys())
+        if include_unconfigured and sys_net.is_dir():
+            all_ifaces.update(p.name for p in sys_net.iterdir())
+
+        for iface in sorted(all_ifaces):
+            if iface == "lo":
+                continue
+            sys_dir = sys_net / iface
+            oper = ""
+            speed = ""
+            is_wifi = (sys_dir / "wireless").exists() if sys_dir.is_dir() else False
+            if (sys_dir / "operstate").is_file():
+                try:
+                    oper = (sys_dir / "operstate").read_text(encoding="utf-8").strip().lower()
+                except OSError:
+                    pass
+            if (sys_dir / "speed").is_file():
+                try:
+                    sp_val = int((sys_dir / "speed").read_text(encoding="utf-8").strip())
+                    if sp_val > 0:
+                        speed = f"{sp_val}Mb/s"
+                except (OSError, ValueError):
+                    pass
+            link_active = oper in {"up", "unknown", ""}
+            hw_name = "Wi-Fi" if is_wifi else ("Ethernet" if (sys_dir / "device").exists() else "")
+            ips = iface_ips.get(iface, [])
+            if ips:
+                for ip, mask in ips:
+                    ik = _classify_interface(iface, hardware_name=hw_name, media=speed, ip=ip)
+                    add(ip, iface, mask, iface_kind=ik, link_active=link_active, media=speed, hardware_name=hw_name)
+            elif include_unconfigured:
+                ik = _classify_interface(iface, hardware_name=hw_name, media=speed)
+                if ik == "wired" and oper == "up":
+                    add("", iface, "255.255.255.0", iface_kind=ik, link_active=True, media=speed, hardware_name=hw_name)
+
     elif kind in {"macos", "bsd"} and shutil.which("ifconfig"):
+        hw_ports = _macos_hardware_ports()
         out = _run_cmd(["ifconfig"])
-        cur_iface, active = "", False
+        blocks: list[dict[str, object]] = []
+        cur: dict[str, object] | None = None
+        bridge0_members: set[str] = set()
+
         for line in out.splitlines():
             m_hdr = re.match(r"^([A-Za-z0-9_.:-]+):\s+flags=\d+<([^>]*)>", line)
             if m_hdr:
-                cur_iface = m_hdr.group(1)
-                flags = m_hdr.group(2).split(",")
-                active = "UP" in flags and "LOOPBACK" not in flags
+                cur = {
+                    "iface": m_hdr.group(1),
+                    "flags": set(m_hdr.group(2).split(",")),
+                    "inets": [],
+                    "media": "",
+                    "status": "",
+                }
+                blocks.append(cur)
                 continue
-            if active:
-                m_inet = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)(?:\s+netmask\s+(\S+))?", line)
-                if m_inet:
-                    mask = _hex_mask_to_dotted(m_inet.group(2) or "255.255.255.0")
-                    add(m_inet.group(1), cur_iface, mask)
+            if cur is None:
+                continue
+            if cur["iface"] == "bridge0":
+                m_mem = re.match(r"^\s+member:\s+(\S+)", line)
+                if m_mem:
+                    bridge0_members.add(m_mem.group(1))
+            m_inet = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)(?:\s+netmask\s+(\S+))?", line)
+            if m_inet:
+                mask = _hex_mask_to_dotted(m_inet.group(2) or "255.255.255.0")
+                cur["inets"].append((m_inet.group(1), mask))  # type: ignore[union-attr]
+            m_media = re.match(r"^\s+media:\s+(.+)$", line)
+            if m_media:
+                cur["media"] = _extract_media_summary(m_media.group(1))
+            m_status = re.match(r"^\s+status:\s+(\S+)", line)
+            if m_status:
+                cur["status"] = m_status.group(1).lower()
+
+        for blk in blocks:
+            iface = str(blk["iface"])
+            flags: set[str] = blk["flags"]  # type: ignore[assignment]
+            if "UP" not in flags or "LOOPBACK" in flags:
+                continue
+            media = str(blk["media"])
+            status = str(blk["status"])
+            link_active = status != "inactive"
+            hw_name = hw_ports.get(iface, "Internet Sharing" if _SHARING_IFACE_RE.match(iface) else "")
+            tb_member = iface in bridge0_members and not _WIRED_NAME_RE.search(hw_name)
+            inets: list[tuple[str, str]] = blk["inets"]  # type: ignore[assignment]
+            if inets:
+                for ip, mask in inets:
+                    ik = _classify_interface(
+                        iface,
+                        hardware_name=hw_name,
+                        media=media,
+                        ip=ip,
+                        is_thunderbolt_member=tb_member,
+                    )
+                    add(
+                        ip,
+                        iface,
+                        mask,
+                        iface_kind=ik,
+                        link_active=link_active,
+                        media=media,
+                        hardware_name=hw_name,
+                    )
+            elif include_unconfigured:
+                ik = _classify_interface(
+                    iface,
+                    hardware_name=hw_name,
+                    media=media,
+                    is_thunderbolt_member=tb_member,
+                )
+                if ik == "wired" and status == "active":
+                    add(
+                        "",
+                        iface,
+                        "255.255.255.0",
+                        iface_kind=ik,
+                        link_active=True,
+                        media=media,
+                        hardware_name=hw_name,
+                    )
+
     elif kind == "windows" and shutil.which("powershell"):
         ps = (
             'Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | '
-            'Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } | '
-            'ForEach-Object { Write-Output ("{0}`t{1}`t{2}" -f $_.IPAddress, $_.InterfaceAlias, $_.PrefixLength) }'
+            'Where-Object { $_.IPAddress -notlike "127.*" } | '
+            'ForEach-Object { '
+            '$ad = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; '
+            'Write-Output ("{0}`t{1}`t{2}`t{3}`t{4}`t{5}" -f $_.IPAddress, $_.InterfaceAlias, $_.PrefixLength, '
+            '$(if ($ad) { $ad.InterfaceDescription } else { "" }), '
+            '$(if ($ad) { $ad.LinkSpeed } else { "" }), '
+            '$(if ($ad) { $ad.Status } else { "Up" })) }'
         )
         for line in _run_cmd(["powershell", "-NoProfile", "-Command", ps]).splitlines():
             parts = line.strip().split("\t")
-            if len(parts) == 3 and parts[2].isdigit():
-                mask = str(ipaddress.IPv4Network(f"0.0.0.0/{parts[2]}").netmask)
-                add(parts[0], parts[1], mask)
+            if len(parts) >= 3 and parts[2].isdigit():
+                ip, iface, prefix = parts[0], parts[1], parts[2]
+                desc = parts[3] if len(parts) > 3 else ""
+                speed = parts[4] if len(parts) > 4 else ""
+                status = parts[5].lower() if len(parts) > 5 else "up"
+                mask = str(ipaddress.IPv4Network(f"0.0.0.0/{prefix}").netmask)
+                ik = _classify_interface(iface, hardware_name=f"{iface} {desc}", media=speed, ip=ip)
+                add(
+                    ip,
+                    iface,
+                    mask,
+                    iface_kind=ik,
+                    link_active=(status == "up"),
+                    media=speed,
+                    hardware_name=desc,
+                )
 
     # Fallback via primary UDP route socket if OS command was restricted or absent
     if not found:
@@ -255,40 +528,213 @@ def same_subnet(ip_a: str, ip_b: str, netmask: str) -> bool:
         return False
 
 
-def rank_host_ips(route: DefaultRoute, last_host_ip: str = "") -> list[HostInterface]:
-    """Score and rank active host LAN IPv4 addresses."""
-    candidates = list_host_interfaces()
+def infer_direct_peer_ip(host_ip: str, netmask: str = DEFAULT_DIRECT_NETMASK) -> str:
+    """Suggest the conventional direct-link PS5 peer IP (e.g. 10.10.10.1 -> 10.10.10.2)."""
+    try:
+        iface = ipaddress.IPv4Interface(f"{host_ip}/{netmask}")
+        net = iface.network
+        host_int = int(iface.ip)
+        for candidate_int in (host_int + 1, host_int - 1):
+            cand = ipaddress.IPv4Address(candidate_int)
+            if cand in net and cand != net.network_address and cand != net.broadcast_address and cand != iface.ip:
+                return str(cand)
+    except ValueError:
+        pass
+    return DEFAULT_DIRECT_PS5_IP
+
+
+def format_interface_tag(iface: HostInterface) -> str:
+    """Short human-readable link descriptor such as 'wired · 1000baseT' or 'Wi-Fi'."""
+    parts: list[str] = []
+    if iface.kind == "wired":
+        parts.append(iface.hardware_name or "wired Ethernet")
+    elif iface.kind == "sharing":
+        parts.append("Internet Sharing")
+    elif iface.kind == "wifi":
+        parts.append("Wi-Fi")
+    elif iface.hardware_name:
+        parts.append(iface.hardware_name)
+    if iface.media and iface.media.lower() not in {"autoselect", "none"}:
+        parts.append(iface.media)
+    return " · ".join(parts) if parts else iface.iface
+
+
+def rank_host_ips(
+    route: DefaultRoute,
+    last_host_ip: str = "",
+    *,
+    prefer_direct: bool = False,
+    preferred_iface: str = "",
+    include_link_local: bool = False,
+    include_unconfigured: bool = False,
+) -> list[HostInterface]:
+    """Score and rank active host LAN IPv4 addresses (optionally prioritizing direct wired Ethernet)."""
+    if include_link_local or include_unconfigured:
+        candidates = list_host_interfaces(
+            include_link_local=include_link_local,
+            include_unconfigured=include_unconfigured,
+        )
+    else:
+        candidates = list_host_interfaces()
+
     for c in candidates:
         score = 0
         reasons: list[str] = []
-        addr = ipaddress.IPv4Address(c.ip)
-        if route.src_ip and c.ip == route.src_ip:
-            score += 120
-            reasons.append("default-route source IP")
-        if route.iface and c.iface == route.iface:
-            score += 100
-            reasons.append(f"default-route interface ({c.iface})")
-        if route.gateway and same_subnet(c.ip, route.gateway, c.netmask):
-            score += 50
-            reasons.append(f"matches gateway {route.gateway}")
-        if addr.is_private and not (ipaddress.IPv4Address("100.64.0.0") <= addr <= ipaddress.IPv4Address("100.127.255.255")):
-            score += 20
-            reasons.append("private LAN")
-        if _VIRTUAL_IFACE_RE.match(c.iface) or (
-            ipaddress.IPv4Address("100.64.0.0") <= addr <= ipaddress.IPv4Address("100.127.255.255")
-        ):
-            score -= 80
+        addr = ipaddress.IPv4Address(c.ip) if c.ip else None
+        is_cgnat = bool(
+            addr and ipaddress.IPv4Address("100.64.0.0") <= addr <= ipaddress.IPv4Address("100.127.255.255")
+        )
+        is_virtual = c.kind == "virtual" or (c.kind == "unknown" and _VIRTUAL_IFACE_RE.match(c.iface)) or is_cgnat
+
+        if preferred_iface and c.iface == preferred_iface:
+            score += 400
+            reasons.append(f"selected interface ({c.iface})")
+
+        if prefer_direct:
+            if c.kind == "wired":
+                score += 260
+                reasons.append(f"direct {format_interface_tag(c)}")
+                if c.link_active:
+                    score += 40
+                if route.iface and c.iface != route.iface:
+                    score += 60
+                    reasons.append("dedicated LAN link")
+            elif c.kind == "sharing":
+                score += 210
+                reasons.append("macOS Internet Sharing")
+            elif c.kind == "wifi":
+                score -= 40
+                reasons.append("Wi-Fi (not direct Ethernet)")
+
+            if addr and addr.is_private and not is_cgnat and not c.is_link_local:
+                score += 45
+                reasons.append("static LAN IP")
+            elif c.is_link_local:
+                score += 15
+                reasons.append("link-local (needs static IP)")
+            elif not c.ip:
+                score += 10
+                reasons.append("unconfigured Ethernet link")
+        else:
+            if route.src_ip and c.ip == route.src_ip:
+                score += 120
+                reasons.append("default-route source IP")
+            if route.iface and c.iface == route.iface:
+                score += 100
+                reasons.append(f"default-route interface ({c.iface})")
+            if route.gateway and c.ip and same_subnet(c.ip, route.gateway, c.netmask):
+                score += 50
+                reasons.append(f"matches gateway {route.gateway}")
+            if c.kind == "wired":
+                score += 25
+                reasons.append(format_interface_tag(c))
+            elif c.kind == "sharing":
+                score += 15
+                reasons.append("Internet Sharing")
+            if addr and addr.is_private and not is_cgnat and not c.is_link_local:
+                score += 20
+                reasons.append("private LAN")
+            if _PHYSICAL_IFACE_RE.match(c.iface) and not is_virtual:
+                score += 10
+
+        if is_virtual:
+            score -= 120
             reasons.append("virtual/VPN interface")
-        elif _PHYSICAL_IFACE_RE.match(c.iface):
-            score += 10
-        if last_host_ip and c.ip == last_host_ip:
+        if last_host_ip and c.ip and c.ip == last_host_ip:
             score += 5
             reasons.append("last session")
+
         c.score = score
         c.reason = ", ".join(reasons[:2]) if reasons else "active IPv4"
 
     candidates.sort(key=lambda x: (-x.score, x.iface, x.ip))
     return candidates
+
+
+def list_direct_interfaces(route: DefaultRoute, last_host_ip: str = "", preferred_iface: str = "") -> list[HostInterface]:
+    """Return active wired Ethernet / Internet Sharing interfaces suitable for direct PS5 LAN."""
+    ranked = rank_host_ips(
+        route,
+        last_host_ip=last_host_ip,
+        prefer_direct=True,
+        preferred_iface=preferred_iface,
+        include_link_local=True,
+        include_unconfigured=True,
+    )
+    direct = [
+        c
+        for c in ranked
+        if (preferred_iface and c.iface == preferred_iface)
+        or (c.kind in {"wired", "sharing"} and c.link_active)
+    ]
+    return direct
+
+
+def configure_direct_interface(
+    iface: str,
+    host_ip: str = DEFAULT_DIRECT_HOST_IP,
+    netmask: str = DEFAULT_DIRECT_NETMASK,
+) -> tuple[str, str]:
+    """Configure a point-to-point static IPv4 on `iface` without changing the default route.
+
+    Returns (method_description, macos_service_name).
+    """
+    if not iface:
+        raise ValueError("Cannot configure direct LAN without an interface name (pass --iface).")
+    if not is_valid_ipv4(host_ip) or not is_valid_ipv4(netmask):
+        raise ValueError(f"Invalid direct LAN IP/netmask: {host_ip}/{netmask}")
+
+    kind = os_kind()
+    prefix = ipaddress.IPv4Network(f"0.0.0.0/{netmask}").prefixlen
+    need_sudo = hasattr(os, "geteuid") and os.geteuid() != 0
+    elev = ["sudo"] if (need_sudo and shutil.which("sudo")) else (["doas"] if (need_sudo and shutil.which("doas")) else [])
+
+    if kind == "macos":
+        service = _macos_network_service_for_device(iface)
+        if service and shutil.which("networksetup"):
+            # Omitting the router argument keeps Wi-Fi as the Mac's default internet route.
+            cmd = [*elev, "networksetup", "-setmanual", service, host_ip, netmask]
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode == 0:
+                for _ in range(15):
+                    for cur in list_host_interfaces(include_link_local=True):
+                        if cur.iface == iface and cur.ip == host_ip:
+                            return f"networksetup ({service})", service
+                    time.sleep(0.2)
+                return f"networksetup ({service})", service
+        if shutil.which("ifconfig"):
+            cmd = [*elev, "ifconfig", iface, "inet", host_ip, "netmask", netmask, "up"]
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or "").strip()
+                raise RuntimeError(f"Failed to configure {iface} with {host_ip}/{prefix}: {err}")
+            return f"ifconfig {iface}", service
+        raise RuntimeError("Neither networksetup nor ifconfig was found to configure the direct LAN adapter.")
+
+    if kind == "linux":
+        if shutil.which("ip"):
+            res1 = subprocess.run(
+                [*elev, "ip", "addr", "replace", f"{host_ip}/{prefix}", "dev", iface],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            res2 = subprocess.run(
+                [*elev, "ip", "link", "set", iface, "up"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res1.returncode != 0 or res2.returncode != 0:
+                err = ((res1.stderr or res1.stdout) + " " + (res2.stderr or res2.stdout)).strip()
+                raise RuntimeError(f"Failed to configure {iface} with {host_ip}/{prefix}: {err}")
+            return f"ip addr ({iface})", ""
+        raise RuntimeError("`ip` command not found to configure the direct LAN adapter.")
+
+    raise RuntimeError(
+        f"Automatic direct LAN IP configuration is not supported on {kind}. "
+        f"Manually set {iface} to {host_ip} / {netmask} (no gateway) and re-run."
+    )
 
 
 def list_system_dns_servers() -> list[str]:
@@ -496,6 +942,10 @@ def discover_ps5_candidates(
     last_ps5_ip: str = "",
     arp_override: list[tuple[str, str]] | None = None,
     enable_probes: bool = True,
+    extra_ips: list[str] | None = None,
+    iface: str = "",
+    iface_kind: str = "",
+    media: str = "",
 ) -> list[PS5Candidate]:
     """Discover and rank PS5 candidates on the host LAN subnet."""
     try:
@@ -526,6 +976,7 @@ def discover_ps5_candidates(
                 "sm_ok": False,
                 "is_last": False,
                 "in_arp": False,
+                "is_hint": False,
             },
         )
 
@@ -544,6 +995,11 @@ def discover_ps5_candidates(
         if rec:
             rec["is_last"] = True
 
+    for hint_ip in extra_ips or []:
+        rec = ensure(hint_ip)
+        if rec:
+            rec["is_hint"] = True
+
     if enable_probes:
         for ip, (u_type, u_name) in discover_udp987(host_ip, netmask).items():
             rec = ensure(ip)
@@ -553,11 +1009,16 @@ def discover_ps5_candidates(
 
         to_probe = sorted(
             records.values(),
-            key=lambda r: (100 if r["udp_type"] else 0) + (50 if r["sony"] else 0) + (30 if r["is_last"] else 0),
+            key=lambda r: (
+                (100 if r["udp_type"] else 0)
+                + (50 if r["sony"] else 0)
+                + (35 if r["is_hint"] else 0)
+                + (30 if r["is_last"] else 0)
+            ),
             reverse=True,
         )[:32]
 
-        probe_ports = [9021, 9020, shadowmount_port, 9120, 9295]
+        probe_ports = [9021, 9020, shadowmount_port, 9120, 9295, 2121]
 
         def probe_host(rec: dict) -> None:
             for p in probe_ports:
@@ -600,6 +1061,9 @@ def discover_ps5_candidates(
         if 9295 in r["ports"]:
             score += 120
             reasons.append("PS5 Remote Play :9295 open")
+        if 2121 in r["ports"]:
+            score += 90
+            reasons.append("PS5 FTP :2121 open")
         if r["sony"]:
             score += 75
             reasons.append(f"Sony MAC {r['mac']}")
@@ -620,8 +1084,67 @@ def discover_ps5_candidates(
                     reason=", ".join(reasons[:3]),
                     mac=r["mac"],
                     open_ports=set(r["ports"]),
+                    iface=iface,
+                    iface_kind=iface_kind,
+                    media=media,
+                    host_ip=host_ip,
                 )
             )
 
     ranked.sort(key=lambda c: (-c.score, c.ip))
     return ranked[:8]
+
+
+def discover_ps5_across_interfaces(
+    interfaces: list[HostInterface],
+    upstream_ip: str,
+    sony_ouis: set[str],
+    shadowmount_port: int = 10101,
+    last_ps5_ip: str = "",
+    *,
+    prefer_wired: bool = True,
+    enable_probes: bool = True,
+) -> list[PS5Candidate]:
+    """Scan all active physical/direct interfaces and prefer wired direct Ethernet over Wi-Fi."""
+    merged: dict[str, PS5Candidate] = {}
+    arp_snapshot = read_arp_neighbors()
+
+    for hi in interfaces:
+        if not hi.ip or hi.kind == "virtual":
+            continue
+        extra: list[str] = []
+        if hi.kind in {"wired", "sharing"} and not hi.is_link_local:
+            peer = infer_direct_peer_ip(hi.ip, hi.netmask)
+            if peer:
+                extra.append(peer)
+
+        cands = discover_ps5_candidates(
+            hi.ip,
+            hi.netmask,
+            upstream_ip,
+            sony_ouis,
+            shadowmount_port=shadowmount_port,
+            last_ps5_ip=last_ps5_ip,
+            arp_override=arp_snapshot,
+            enable_probes=enable_probes,
+            extra_ips=extra,
+            iface=hi.iface,
+            iface_kind=hi.kind,
+            media=hi.media,
+        )
+        for cand in cands:
+            # Boost confirmed PS5 candidates reached over a direct wired Ethernet or sharing link.
+            if prefer_wired and cand.score >= 75:
+                if hi.kind == "wired":
+                    cand.score += 160
+                    link_desc = f"direct {hi.iface}" + (f" · {hi.media}" if hi.media else "")
+                    cand.reason = f"{link_desc} · {cand.reason}"
+                elif hi.kind == "sharing":
+                    cand.score += 120
+                    cand.reason = f"sharing {hi.iface} · {cand.reason}"
+            prev = merged.get(cand.ip)
+            if prev is None or cand.score > prev.score:
+                merged[cand.ip] = cand
+
+    out = sorted(merged.values(), key=lambda c: (-c.score, c.ip))
+    return out[:8]

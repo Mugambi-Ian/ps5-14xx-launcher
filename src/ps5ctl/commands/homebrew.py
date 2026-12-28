@@ -14,9 +14,9 @@ from zipfile import BadZipFile, ZipFile
 
 from ..downloads import download_atomic, get_json, sha256_file
 from ..elfldr import send_elf
-from ..net import detect_default_route, discover_ps5_candidates, rank_host_ips
-from ..paths import DOWNLOADS_DIR, HOST_ROOT, load_catalog, load_state
+from ..paths import DOWNLOADS_DIR, HOST_ROOT, load_catalog
 from ..services import PS5UploadClient, ShadowMountClient
+from ..transfer import resolve_ps5_ip
 from ..ui import ui
 
 
@@ -139,26 +139,10 @@ def _extract_title_folder(zip_path: Path, prefix: str, title_id: str, label: str
 
 
 def _resolve_ps5_ip(cli_ip: str | None, catalog: dict[str, Any]) -> tuple[str, str]:
-    if cli_ip:
-        return cli_ip, "CLI"
-    if os.environ.get("PS5_ADDR"):
-        return os.environ["PS5_ADDR"].strip(), "PS5_ADDR env"
-    state = load_state()
-    route = detect_default_route()
-    host_ips = rank_host_ips(route)
-    if host_ips:
-        cands = discover_ps5_candidates(
-            host_ips[0].ip,
-            host_ips[0].netmask,
-            route.gateway,
-            set(catalog["sony_ouis"]),
-            last_ps5_ip=str(state.get("ps5_ip", "")),
-        )
-        if cands and cands[0].score >= 35:
-            return cands[0].ip, cands[0].reason
-    if state.get("ps5_ip"):
-        return str(state["ps5_ip"]), "last session"
-    return "192.168.8.36", "fallback default"
+    try:
+        return resolve_ps5_ip(cli_ip, catalog)
+    except ValueError:
+        return "192.168.8.36", "fallback default"
 
 
 def run_homebrew(args: argparse.Namespace) -> int:

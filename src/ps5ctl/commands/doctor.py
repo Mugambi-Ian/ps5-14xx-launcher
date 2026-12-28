@@ -10,8 +10,11 @@ from ..elfldr import verify_elf64_x86_64
 from ..net import (
     check_host_port,
     detect_default_route,
-    discover_ps5_candidates,
+    discover_ps5_across_interfaces,
+    format_interface_tag,
     infer_upstream_dns,
+    list_direct_interfaces,
+    list_host_interfaces,
     os_kind,
     rank_host_ips,
 )
@@ -47,6 +50,7 @@ def run_doctor(args: argparse.Namespace) -> int:
     ui.section("Network & Ports")
     route = detect_default_route()
     host_ips = rank_host_ips(route, last_host_ip=str(state.get("host_ip", "")))
+    direct_ifaces = list_direct_interfaces(route, last_host_ip=str(state.get("host_ip", "")))
     if host_ips:
         top = host_ips[0]
         upstream, up_reason = infer_upstream_dns(top.ip, route, last_upstream=str(state.get("upstream", "")))
@@ -61,15 +65,32 @@ def run_doctor(args: argparse.Namespace) -> int:
                 priv = f"missing ({exc})"
                 issues += 1
 
-        ui.kv_block(
-            [
-                ("Host LAN IP", f"{top.ip} ({top.iface}, {top.cidr})", top.reason),
-                ("Upstream DNS", upstream, up_reason),
-                ("UDP 53 (DNS)", dns_status, dns_detail),
-                ("TCP 443 (HTTPS)", https_status, https_detail),
-                ("Elevation", priv, ""),
-            ]
-        )
+        kv_rows: list[tuple[str, str, str]] = [
+            ("Host LAN IP", f"{top.ip} ({top.iface}, {top.cidr})", top.reason),
+            ("Upstream DNS", upstream, up_reason),
+            ("UDP 53 (DNS)", dns_status, dns_detail),
+            ("TCP 443 (HTTPS)", https_status, https_detail),
+            ("Elevation", priv, ""),
+        ]
+        for di in direct_ifaces:
+            if di.iface == top.iface and di.ip == top.ip:
+                continue
+            status_str = di.cidr if di.ip else "active link, no static IP"
+            note = (
+                "ready (use `ps5ctl host --direct`)"
+                if (di.ip and not di.is_link_local)
+                else "run `ps5ctl host --direct` to auto-configure 10.10.10.1/24"
+            )
+            kv_rows.append(("Direct LAN", f"{di.iface} ({format_interface_tag(di)}, {status_str})", note))
+        ui.kv_block(kv_rows)
+
+        for di in direct_ifaces:
+            low_media = (di.media or "").lower()
+            if any(tok in low_media for tok in ("100base", "10base", "100mb/s", "10mb/s")):
+                ui.warn(
+                    f"Direct adapter {di.iface} is linked at {di.media} (~11 MB/s ceiling)",
+                    "Switch to a Gigabit USB 3.0 adapter + Cat5e/Cat6 cable for ~100 MB/s",
+                )
     else:
         ui.warn("No active non-loopback IPv4 detected")
 
@@ -82,25 +103,27 @@ def run_doctor(args: argparse.Namespace) -> int:
         ui.skip("PS5Upload engine not running", f"{up.base} (optional for exploit host)")
 
     ps5_ip = args.ps5_ip or ""
-    if not ps5_ip and host_ips:
-        with ui.spinner("Scanning LAN for PS5..."):
-            cands = discover_ps5_candidates(
-                host_ips[0].ip,
-                host_ips[0].netmask,
-                route.gateway,
-                set(catalog["sony_ouis"]),
-                shadowmount_port=ports["shadowmount"],
-                last_ps5_ip=str(state.get("ps5_ip", "")),
-            )
-        if cands:
-            top_ps5 = cands[0]
-            if top_ps5.score >= 35:
-                ps5_ip = top_ps5.ip
-                ui.ok(f"PS5 candidate: {top_ps5.ip}:{top_ps5.elf_port}", top_ps5.reason)
+    if not ps5_ip:
+        all_ifaces = list_host_interfaces(include_link_local=True)
+        if all_ifaces:
+            with ui.spinner("Scanning LAN & direct links for PS5..."):
+                cands = discover_ps5_across_interfaces(
+                    all_ifaces,
+                    route.gateway,
+                    set(catalog["sony_ouis"]),
+                    shadowmount_port=ports["shadowmount"],
+                    last_ps5_ip=str(state.get("ps5_ip", "")),
+                    prefer_wired=True,
+                )
+            if cands:
+                top_ps5 = cands[0]
+                if top_ps5.score >= 35:
+                    ps5_ip = top_ps5.ip
+                    ui.ok(f"PS5 candidate: {top_ps5.ip}:{top_ps5.elf_port}", top_ps5.reason)
+                else:
+                    ui.skip("No confirmed PS5 on LAN", f"{len(cands)} generic neighbor(s) found")
             else:
-                ui.skip("No confirmed PS5 on LAN", f"{len(cands)} generic neighbor(s) found")
-        else:
-            ui.skip("No PS5 detected on LAN", "console may be powered off")
+                ui.skip("No PS5 detected on LAN", "console may be powered off")
 
     if ps5_ip:
         nex_port = probe_nexhen_service(ps5_ip, ports["nexhen_services"])

@@ -459,13 +459,19 @@ class PS5UploadClient:
         ps5_addr: str,
         src_dir: Path,
         dest_root: str,
+        skip_existing: bool = True,
         on_progress=None,
     ) -> dict[str, Any]:
         def _do() -> dict[str, Any]:
             res = _http_json(
                 "POST",
                 f"{self.base}/api/transfer/dir",
-                {"addr": ps5_addr, "src_dir": str(src_dir), "dest_root": dest_root, "skip_existing": "fast"},
+                {
+                    "addr": ps5_addr,
+                    "src_dir": str(src_dir),
+                    "dest_root": dest_root,
+                    "skip_existing": "fast" if skip_existing else "off",
+                },
                 timeout=1800.0,
             )
             job_id = res.get("job_id")

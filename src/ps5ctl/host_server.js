@@ -39,6 +39,7 @@ const bind = args.bind || ip;
 const port = Number(args.port);
 const dnsPort = Number(args['dns-port']);
 const upstream = args.upstream;
+const upstreamOffline = !upstream || upstream.toLowerCase() === 'none' || upstream === '0.0.0.0';
 const upstreamPort = Number(args['upstream-port'] || '53');
 const certPath = args.cert || path.join(root, 'certs', 'localhost.pem');
 const logFile = args.log || null;
@@ -196,6 +197,9 @@ function nxdomain(id, question) {
 }
 
 function forward(message) {
+  if (upstreamOffline) {
+    return Promise.resolve(null);
+  }
   return new Promise((resolve) => {
     const socket = dgram.createSocket('udp4');
     const timer = setTimeout(() => {
@@ -366,7 +370,7 @@ udp.on('error', (error) => {
 });
 udp.bind(dnsPort, bind, () => {
   log(
-    `dns ${bind}:${dnsPort} upstream=${upstream} ` +
+    `dns ${bind}:${dnsPort} upstream=${upstreamOffline ? 'none (offline)' : upstream} ` +
     `rules=${rules.overrides.length}block/${rules.exceptions.length}allow`
   );
 });
