@@ -547,3 +547,18 @@ def probe_nexhen_service(host: str, ports: list[int]) -> int | None:
         if p:
             return p
     return None
+
+
+def detect_active_kstuff_session(
+    ps5_addr: str,
+    nexhen_ports: list[int],
+    shadowmount_port: int = 10101,
+) -> str | None:
+    """Detect whether post-kstuff daemons are already active on the PS5 (re-injecting kstuff risks KP)."""
+    sm = ShadowMountClient(ps5_addr, shadowmount_port)
+    if sm.is_ready(timeout=1.2):
+        return f"ShadowMountPlus (:{shadowmount_port})"
+    nex_port = probe_nexhen_service(ps5_addr, nexhen_ports)
+    if nex_port:
+        return f"nexHEN (:{nex_port})"
+    return None

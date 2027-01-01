@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from fnmatch import fnmatch
 import hashlib
 import json
 import os
@@ -165,6 +166,79 @@ def resolve_cached_payload(name: str, catalog: dict[str, Any]) -> Path | None:
     return None
 
 
+def _resolve_latest_github_asset(repo: str, pattern: str) -> tuple[str, str, str]:
+    """Return (tag_name, asset_url, sha256_or_empty) for the latest stable GitHub release matching pattern."""
+    rel = get_json(f"https://api.github.com/repos/{repo}/releases/latest")
+    tag = str(rel.get("tag_name") or "")
+    assets = rel.get("assets", [])
+    matched = None
+    sha_asset = None
+    for a in assets:
+        aname = str(a.get("name") or "")
+        if aname.endswith(".sha256") and fnmatch(aname[: -len(".sha256")], pattern):
+            sha_asset = a
+        elif fnmatch(aname, pattern):
+            matched = a
+    if not matched:
+        raise IOError(f"No release asset matching {pattern!r} found in {repo} ({tag or 'latest'}).")
+    digest = str(matched.get("digest") or "")
+    expected_sha = digest.split(":", 1)[1].lower() if digest.lower().startswith("sha256:") else ""
+    if not expected_sha and sha_asset and sha_asset.get("browser_download_url"):
+        expected_sha = fetch_remote_sha256(str(sha_asset["browser_download_url"]))
+    return tag, str(matched["browser_download_url"]), expected_sha
+
+
+def check_upstream_payload_status(name: str, catalog: dict[str, Any]) -> dict[str, Any]:
+    """Compare local cached payload against latest stable GitHub release (read-only)."""
+    spec = catalog["payloads"][name]
+    repo = spec["repo"]
+    cached = resolve_cached_payload(name, catalog)
+    local_sha = sha256_file(cached) if cached else ""
+    local_name = cached.name if cached else ""
+
+    rel = get_json(f"https://api.github.com/repos/{repo}/releases/latest")
+    latest_tag = str(rel.get("tag_name") or "")
+    published_at = str(rel.get("published_at") or "")
+    pattern = spec.get("asset_pattern") or Path(spec["cache_path"]).name
+    asset_name = ""
+    remote_sha = ""
+    for a in rel.get("assets", []):
+        aname = str(a.get("name") or "")
+        if aname.endswith(".sha256"):
+            continue
+        if fnmatch(aname, pattern) or aname == Path(spec["cache_path"]).name:
+            asset_name = aname
+            digest = str(a.get("digest") or "")
+            if digest.lower().startswith("sha256:"):
+                remote_sha = digest.split(":", 1)[1].lower()
+            break
+    if not remote_sha and spec.get("pinned_sha256") and latest_tag == spec.get("pinned_tag"):
+        remote_sha = str(spec["pinned_sha256"]).lower()
+
+    if not cached:
+        state = "not_cached"
+    elif remote_sha and local_sha == remote_sha:
+        state = "up_to_date"
+    elif remote_sha and local_sha != remote_sha:
+        state = "update_available"
+    else:
+        state = "unknown"
+
+    return {
+        "name": name,
+        "label": spec["label"],
+        "repo": repo,
+        "pinned_tag": spec.get("pinned_tag", ""),
+        "latest_tag": latest_tag,
+        "published_at": published_at[:10],
+        "asset_name": asset_name,
+        "local_name": local_name,
+        "local_sha": local_sha,
+        "remote_sha": remote_sha,
+        "state": state,
+    }
+
+
 def ensure_payload(
     name: str,
     catalog: dict[str, Any],
@@ -188,23 +262,58 @@ def ensure_payload(
     existing = None if update else resolve_cached_payload(name, catalog)
 
     if name == "kstuff":
+        pinned_sha = str(spec.get("pinned_sha256") or "").lower()
         target = existing or primary
-        if update or existing is None:
-            with ui.spinner(f"Downloading {label} ({spec['repo']})..."):
+        if update:
+            with ui.spinner(f"Downloading latest {label} ({spec['repo']})..."):
                 try:
-                    expected = fetch_remote_sha256(spec.get("sha256_url", ""))
-                    download_atomic(spec["url"], primary, expected_sha256=expected or None)
-                    if expected:
-                        write_sidecar_sha256(primary, expected)
-                    target = primary
+                    if spec.get("asset_pattern"):
+                        tag, dl_url, expected = _resolve_latest_github_asset(spec["repo"], spec["asset_pattern"])
+                        download_atomic(dl_url, primary, expected_sha256=expected or None)
+                        digest = expected or sha256_file(primary)
+                        write_sidecar_sha256(primary, digest)
+                        target = primary
+                        ui.ok(f"Updated {label} ({tag})", f"{primary.name} · sha256 {digest[:16]}…")
+                    else:
+                        expected = fetch_remote_sha256(spec.get("sha256_url", "")) or pinned_sha
+                        download_atomic(spec["url"], primary, expected_sha256=expected or None)
+                        digest = expected or sha256_file(primary)
+                        write_sidecar_sha256(primary, digest)
+                        target = primary
+                        ui.ok(f"Updated {label}", f"{primary.name} · sha256 {digest[:16]}…")
                 except Exception as exc:
                     fallback_url = spec.get("fallback_url")
                     if not fallback_url:
                         raise
                     ui.warn("Primary Kstuff download failed — trying fallback", str(exc))
                     download_atomic(fallback_url, primary)
+                    write_sidecar_sha256(primary, sha256_file(primary))
                     target = primary
+        elif existing is None or (pinned_sha and not primary.is_file()):
+            with ui.spinner(f"Downloading {label} ({spec.get('pinned_tag') or spec['repo']})..."):
+                try:
+                    expected = pinned_sha or fetch_remote_sha256(spec.get("sha256_url", ""))
+                    download_atomic(spec["url"], primary, expected_sha256=expected or None)
+                    digest = expected or sha256_file(primary)
+                    write_sidecar_sha256(primary, digest)
+                    target = primary
+                except Exception as exc:
+                    fallback_url = spec.get("fallback_url")
+                    if existing is not None and existing.is_file():
+                        ui.warn(f"Could not fetch {label} {spec.get('pinned_tag', '')} — using legacy cache", str(exc))
+                        target = existing
+                    elif fallback_url:
+                        ui.warn("Primary Kstuff download failed — trying fallback", str(exc))
+                        download_atomic(fallback_url, primary)
+                        target = primary
+                    else:
+                        raise
             ui.ok(f"Ready: {label}", target.name)
+        elif strict and pinned_sha:
+            actual = sha256_file(target)
+            sidecar = read_sidecar_sha256(target)
+            if actual != pinned_sha and (not sidecar or actual != sidecar):
+                raise IOError(f"Refusing unverified {label} under --strict-checksums.")
 
     elif name == "shadowmount":
         target = existing or primary

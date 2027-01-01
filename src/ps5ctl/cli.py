@@ -47,6 +47,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_host.add_argument("--nexhen", default=None, help="Explicit nexHEN ELF path")
     p_host.add_argument("--shadowmount", default=None, help="Explicit ShadowMountPlus ELF path")
     p_host.add_argument("--autoloader", default=None, help="Explicit eymenhuda ElNino Autoloader ELF path")
+    p_host.add_argument(
+        "-p",
+        "--payloads",
+        action="append",
+        default=None,
+        metavar="PAYLOADS",
+        help="Ordered payloads to load (comma-separated or repeatable): nanodns, kstuff, nexhen, shadowmount, autoloader, all, none, or local .elf path",
+    )
     p_host.add_argument("--update-payloads", action="store_true", help="Re-download latest upstream payloads")
     p_host.add_argument("--strict-checksums", action="store_true", help="Abort on non-pinned local payload checksums")
     p_host.add_argument("--host-only", action="store_true", help="Start only the DNS/HTTPS exploit host")
@@ -57,6 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_host.add_argument("--skip-shadowmount", action="store_true", help="Skip ShadowMountPlus + scan stage")
     p_host.add_argument("--skip-autoloader", action="store_true", help="Skip ElNino Autoloader & /data/ps5_autoloader/ stage")
     p_host.add_argument("--reinstall-autoloader", action="store_true", help="Re-send ElNino Autoloader ELF even if already installed")
+    p_host.add_argument("--force-kstuff", action="store_true", help="Send Kstuff even if post-Kstuff services are already active (may KP)")
     p_host.add_argument("--kstuff-delay", type=int, default=7, help="Seconds for Kstuff patches to settle (default: 7)")
     p_host.add_argument("-i", "--interactive", action="store_true", help="Pause for Enter confirmation before each stage")
     p_host.add_argument("--dry-run", action="store_true", help="Print inferred recommendations and exit")
@@ -75,6 +84,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--kstuff", default=None, help="Explicit Kstuff 14.xx ELF path")
     p_auto.add_argument("--nexhen", default=None, help="Explicit nexHEN ELF path")
     p_auto.add_argument("--shadowmount", default=None, help="Explicit ShadowMountPlus ELF path")
+    p_auto.add_argument(
+        "-p",
+        "--payloads",
+        action="append",
+        default=None,
+        metavar="PAYLOADS",
+        help="Ordered payloads for /data/ps5_autoloader/autoload.txt (comma-separated or repeatable): nanodns, kstuff, nexhen, shadowmount, all, or local .elf path",
+    )
     p_auto.add_argument("--nanodns-only", action="store_true", help="Only include nanodns.elf in /data/ps5_autoloader/autoload.txt")
     p_auto.add_argument("--skip-nanodns", action="store_true", help="Exclude nanoDNS from autoload.txt")
     p_auto.add_argument("--skip-kstuff", action="store_true", help="Exclude Kstuff from autoload.txt")
@@ -84,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--update-payloads", action="store_true", help="Re-download latest upstream payloads and autoloader")
     p_auto.add_argument("--strict-checksums", action="store_true", help="Abort on non-pinned local payload checksums")
     p_auto.add_argument("--reinstall", action="store_true", help="Re-send ElNino Autoloader ELF even if already installed")
+    p_auto.add_argument("--force-sync", action="store_true", help="Re-upload all selected ELFs even if remote file size matches")
     p_auto.add_argument("--sync-only", action="store_true", help="Only sync /data/ps5_autoloader/ ELFs and autoload.txt over FTP")
     p_auto.add_argument("--dry-run", action="store_true", help="Preview target and generated autoload.txt without sending")
     p_auto.set_defaults(func=run_autoloader)
@@ -98,13 +116,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_pay_verify = pay_sub.add_parser("verify", help="Verify cached payload ELF64 headers and SHA-256 digests")
     p_pay_verify.set_defaults(func=run_payload)
 
-    p_pay_send = pay_sub.add_parser("send", help="Send a cataloged payload (nanodns|kstuff|nexhen|shadowmount|autoloader) or local .elf")
-    p_pay_send.add_argument("target", help="Payload name (nanodns, kstuff, nexhen, shadowmount, autoloader) or path to an .elf file")
+    p_pay_update = pay_sub.add_parser(
+        "update",
+        help="Audit and safely update cached payloads (and optionally sync /data/ps5_autoloader/ without live Kstuff re-injection)",
+    )
+    p_pay_update.add_argument(
+        "targets",
+        nargs="*",
+        help="Payload name(s) to audit/update (default: all; comma- or space-separated)",
+    )
+    p_pay_update.add_argument("--check", action="store_true", help="Audit upstream releases against local cache without downloading")
+    p_pay_update.add_argument("--sync-autoloader", action="store_true", help="After updating cache, force-sync /data/ps5_autoloader/ over FTP")
+    p_pay_update.add_argument("--ps5-ip", default=os.environ.get("PS5_ADDR"), help="PS5 LAN IPv4 for --sync-autoloader")
+    p_pay_update.add_argument("--ftp-port", type=int, default=2121, help="PS5 FTP port for --sync-autoloader (default: 2121)")
+    p_pay_update.add_argument("--kstuff-delay", type=int, default=7, help="Delay in seconds after Kstuff in autoload.txt (default: 7)")
+    p_pay_update.set_defaults(func=run_payload)
+
+    p_pay_send = pay_sub.add_parser("send", help="Send one or more cataloged payloads (nanodns|kstuff|nexhen|shadowmount|autoloader) or local .elf files")
+    p_pay_send.add_argument(
+        "targets",
+        nargs="+",
+        help="Payload name(s) (nanodns, kstuff, nexhen, shadowmount, autoloader, all; comma- or space-separated) or local .elf file path(s)",
+    )
     p_pay_send.add_argument("--ps5-ip", default=os.environ.get("PS5_ADDR"), help="PS5 LAN IPv4 (default: inferred/saved)")
     p_pay_send.add_argument("--elf-port", type=int, default=None, help="PS5 elfldr TCP port (default: 9021)")
+    p_pay_send.add_argument("--shadowmount-port", type=int, default=10101, help="ShadowMountPlus port for active-session guard (default: 10101)")
+    p_pay_send.add_argument("--kstuff-delay", type=int, default=7, help="Seconds to wait after Kstuff when sending multiple payloads (default: 7)")
+    p_pay_send.add_argument("--delay", type=float, default=None, help="Override delay in seconds between multiple payloads")
+    p_pay_send.add_argument("--force", action="store_true", help="Send even if payload/session is already active on PS5 (may KP)")
     p_pay_send.add_argument("--update", action="store_true", help="Force re-download before sending")
     p_pay_send.add_argument("--strict-checksums", action="store_true", help="Fail on non-pinned local payload checksums")
-    p_pay_send.add_argument("--dry-run", action="store_true", help="Validate payload and target without sending")
+    p_pay_send.add_argument("--dry-run", action="store_true", help="Validate payload(s) and target without sending")
     p_pay_send.set_defaults(func=run_payload)
 
     # ps5ctl homebrew

@@ -10,12 +10,20 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ps5ctl.cli import build_parser
-from ps5ctl.commands.autoloader import build_autoload_txt, build_nanodns_ini
+from ps5ctl.commands.autoloader import _resolve_payload_plan, build_autoload_txt, build_nanodns_ini
 from ps5ctl.commands.dump import resolve_remote_dest
 from ps5ctl.commands.homebrew import matches_kind
+from ps5ctl.commands.host import _select_host_payloads
 from ps5ctl.commands.install import detect_install_kind
 from ps5ctl.downloads import resolve_cached_payload, sha256_file
 from ps5ctl.elfldr import send_elf, verify_elf64_x86_64
+from ps5ctl.payload_spec import (
+    DEFAULT_AUTOLOAD_PAYLOADS,
+    DEFAULT_HOST_PAYLOADS,
+    find_payload_order_warnings,
+    format_payload_sequence,
+    parse_payload_selection,
+)
 from ps5ctl.net import (
     DefaultRoute,
     HostInterface,
@@ -438,6 +446,91 @@ class TestElNinoAutoloader(unittest.TestCase):
         self.assertTrue(auto_args.nanodns_only)
         self.assertTrue(auto_args.reinstall)
         self.assertTrue(auto_args.dry_run)
+
+    def test_payload_selection_parsing_and_cli(self) -> None:
+        cat = load_catalog()
+        parser = build_parser()
+
+        # Comma-separated, repeatable, aliases, order preservation, deduplication
+        specs = parse_payload_selection(
+            ["kstuff,shadowmountplus", "kstuff", "elnino"],
+            cat,
+            default_names=DEFAULT_HOST_PAYLOADS,
+        )
+        self.assertEqual([s.value for s in specs], ["kstuff", "shadowmount", "autoloader"])
+        self.assertEqual(format_payload_sequence(specs), "kstuff -> shadowmount -> autoloader")
+
+        # 'none' yields empty list when allowed, errors when disallowed or combined
+        self.assertEqual(
+            parse_payload_selection(["none"], cat, default_names=DEFAULT_HOST_PAYLOADS, allow_none=True),
+            [],
+        )
+        with self.assertRaises(ValueError):
+            parse_payload_selection(["none"], cat, default_names=DEFAULT_AUTOLOAD_PAYLOADS, allow_none=False)
+        with self.assertRaises(ValueError):
+            parse_payload_selection(["none,kstuff"], cat, default_names=DEFAULT_HOST_PAYLOADS)
+
+        # 'all' + skip filter
+        all_no_sm = parse_payload_selection(
+            ["all"],
+            cat,
+            default_names=DEFAULT_HOST_PAYLOADS,
+            skip_names={"shadowmount"},
+        )
+        self.assertEqual([s.value for s in all_no_sm], ["nanodns", "kstuff", "nexhen", "autoloader"])
+
+        # Disallowed payload (autoloader inside autoload.txt)
+        with self.assertRaises(ValueError):
+            parse_payload_selection(
+                ["kstuff,autoloader"],
+                cat,
+                default_names=DEFAULT_AUTOLOAD_PAYLOADS,
+                disallow_names={"autoloader"},
+                allow_none=False,
+            )
+
+        # Unknown payload raises ValueError
+        with self.assertRaises(ValueError):
+            parse_payload_selection(["not_a_payload"], cat, default_names=DEFAULT_HOST_PAYLOADS)
+
+        # Custom local .elf file path alongside catalog names
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_elf = Path(tmp) / "custom_test.elf"
+            custom_elf.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + b"\x02\x00\x3e\x00" + b"\x00" * 44)
+            host_args = parser.parse_args(["host", "-p", f"kstuff,{custom_elf}", "--dry-run"])
+            host_specs = _select_host_payloads(host_args, cat)
+            self.assertEqual([(s.kind, s.label) for s in host_specs], [("catalog", "kstuff"), ("file", "custom_test.elf")])
+
+            # --host-only conflicts with --payloads
+            conflict_args = parser.parse_args(["host", "--host-only", "--payloads", "kstuff"])
+            with self.assertRaises(ValueError):
+                _select_host_payloads(conflict_args, cat)
+
+            # autoloader --payloads and conflict with --nanodns-only
+            auto_conflict = parser.parse_args(["autoloader", "--nanodns-only", "--payloads", "kstuff"])
+            with self.assertRaises(ValueError):
+                _resolve_payload_plan(auto_conflict, cat)
+
+            # payload send supports multiple space- and comma-separated targets
+            send_args = parser.parse_args(["payload", "send", "nanodns,kstuff", str(custom_elf), "--delay", "2.5", "--dry-run"])
+            self.assertEqual(send_args.targets, ["nanodns,kstuff", str(custom_elf)])
+            self.assertEqual(send_args.delay, 2.5)
+            self.assertFalse(send_args.force)
+
+            # payload update CLI parsing
+            upd_args = parser.parse_args(["payload", "update", "kstuff", "autoloader", "--check"])
+            self.assertEqual(upd_args.targets, ["kstuff", "autoloader"])
+            self.assertTrue(upd_args.check)
+            self.assertFalse(upd_args.sync_autoloader)
+
+        # Risky payload order warnings (nexhen/shadowmount before kstuff)
+        bad_order = parse_payload_selection(["shadowmount,kstuff"], cat, default_names=DEFAULT_HOST_PAYLOADS)
+        warnings = find_payload_order_warnings(bad_order)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("shadowmount before kstuff", warnings[0])
+
+        good_order = parse_payload_selection(["nanodns,kstuff,nexhen,shadowmount"], cat, default_names=DEFAULT_HOST_PAYLOADS)
+        self.assertEqual(find_payload_order_warnings(good_order), [])
 
     def test_host_server_dns_filters_nanodns_rules(self) -> None:
         import socket

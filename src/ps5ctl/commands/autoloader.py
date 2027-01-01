@@ -10,6 +10,14 @@ from ..downloads import ensure_payload
 from ..elfldr import send_elf
 from ..net import is_valid_port, tcp_probe
 from ..paths import load_catalog, load_state, save_state
+from ..payload_spec import (
+    DEFAULT_AUTOLOAD_PAYLOADS,
+    NANODNS_DELAY_MS,
+    NEXHEN_DELAY_MS,
+    find_payload_order_warnings,
+    parse_payload_selection,
+    resolve_payload_specs,
+)
 from ..transfer import ftp_file_size, ftp_upload_bytes, ftp_upload_local_file, open_ftp, resolve_ps5_ip
 from ..ui import ui
 
@@ -18,10 +26,6 @@ REMOTE_AUTOLOADER_ELF = "/data/elnino_autoloader/autoload.elf"
 REMOTE_PS5_AUTOLOADER_DIR = "/data/ps5_autoloader"
 REMOTE_AUTOLOAD_TXT = "/data/ps5_autoloader/autoload.txt"
 REMOTE_NANODNS_INI = "/data/nanodns/nanodns.ini"
-
-
-NANODNS_DELAY_MS = 1000
-NEXHEN_DELAY_MS = 5000
 
 
 def build_nanodns_ini(dns_filter: dict[str, Any] | None = None) -> str:
@@ -224,36 +228,45 @@ def build_default_payload_plan(
 
 def _resolve_payload_plan(args: argparse.Namespace, catalog: dict[str, Any]) -> list[tuple[Path, int]]:
     nanodns_only = getattr(args, "nanodns_only", False)
-    return build_default_payload_plan(
+    raw_payloads = getattr(args, "payloads", None)
+    if nanodns_only and raw_payloads:
+        raise ValueError("Cannot combine --nanodns-only with --payloads.")
+
+    skip_names: set[str] = set()
+    if getattr(args, "skip_nanodns", False):
+        skip_names.add("nanodns")
+    if getattr(args, "skip_kstuff", False):
+        skip_names.add("kstuff")
+    if getattr(args, "skip_nexhen", False):
+        skip_names.add("nexhen")
+    if getattr(args, "skip_shadowmount", False):
+        skip_names.add("shadowmount")
+
+    specs = parse_payload_selection(
+        ["nanodns"] if nanodns_only else raw_payloads,
+        catalog,
+        default_names=DEFAULT_AUTOLOAD_PAYLOADS,
+        skip_names=skip_names,
+        disallow_names={"autoloader"},
+        allow_none=False,
+    )
+    for warning in find_payload_order_warnings(specs):
+        ui.warn("Risky autoload order", warning)
+    custom_overrides = {
+        "nanodns": Path(args.nanodns) if getattr(args, "nanodns", None) else None,
+        "kstuff": Path(args.kstuff) if getattr(args, "kstuff", None) else None,
+        "nexhen": Path(args.nexhen) if getattr(args, "nexhen", None) else None,
+        "shadowmount": Path(args.shadowmount) if getattr(args, "shadowmount", None) else None,
+    }
+    resolved = resolve_payload_specs(
+        specs,
         catalog,
         kstuff_delay=int(args.kstuff_delay),
         update_payloads=args.update_payloads,
         strict_checksums=args.strict_checksums,
-        nanodns_path=(
-            ensure_payload("nanodns", catalog, custom_path=Path(args.nanodns))
-            if getattr(args, "nanodns", None)
-            else None
-        ),
-        kstuff_path=(
-            ensure_payload("kstuff", catalog, custom_path=Path(args.kstuff))
-            if getattr(args, "kstuff", None)
-            else None
-        ),
-        nexhen_path=(
-            ensure_payload("nexhen", catalog, custom_path=Path(args.nexhen))
-            if getattr(args, "nexhen", None)
-            else None
-        ),
-        shadowmount_path=(
-            ensure_payload("shadowmount", catalog, custom_path=Path(args.shadowmount))
-            if getattr(args, "shadowmount", None)
-            else None
-        ),
-        include_nanodns=not getattr(args, "skip_nanodns", False),
-        include_kstuff=not nanodns_only and not getattr(args, "skip_kstuff", False),
-        include_nexhen=not nanodns_only and not getattr(args, "skip_nexhen", False),
-        include_shadowmount=not nanodns_only and not getattr(args, "skip_shadowmount", False),
+        custom_overrides=custom_overrides,
     )
+    return [(item.path, item.delay_ms) for item in resolved]
 
 
 def run_autoloader(args: argparse.Namespace) -> int:
@@ -303,6 +316,6 @@ def run_autoloader(args: argparse.Namespace) -> int:
         payload_plan=payload_plan,
         reinstall=args.reinstall,
         sync_only=args.sync_only,
-        force_sync=args.update_payloads,
+        force_sync=bool(args.update_payloads or getattr(args, "force_sync", False)),
     )
     return 0

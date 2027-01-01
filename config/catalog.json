@@ -18,13 +18,19 @@
       "cache_path": "drakmor__nanoDNS/nanodns.elf"
     },
     "kstuff": {
-      "label": "Kstuff 14.xx",
-      "repo": "EchoStretch/kstuff-ng",
-      "url": "https://github.com/EchoStretch/kstuff-ng/releases/latest/download/kstuff-14xx.elf",
-      "sha256_url": "https://github.com/EchoStretch/kstuff-ng/releases/latest/download/kstuff-14xx.elf.sha256",
-      "fallback_url": "https://github.com/Fenix46/kstuff-ng-14.xx/releases/latest/download/kstuff.elf",
-      "cache_path": "EchoStretch__kstuff-ng/kstuff-14xx.elf",
-      "legacy_paths": ["Fenix46__kstuff-ng-14.xx/kstuff.elf"]
+      "label": "Kstuff 14.xx (p2k)",
+      "repo": "Pharaoh2k/kstuff-ng-p2k",
+      "pinned_tag": "v1.06-p2k.5",
+      "url": "https://github.com/Pharaoh2k/kstuff-ng-p2k/releases/download/v1.06-p2k.5/kstuff-ng-p2k-1.06.5.elf",
+      "sha256_url": "https://github.com/Pharaoh2k/kstuff-ng-p2k/releases/download/v1.06-p2k.5/kstuff-ng-p2k-1.06.5.elf.sha256",
+      "pinned_sha256": "525a4442100db8cf5ff9b1b32470554d205b5510a7243d945cffb85f3282281b",
+      "asset_pattern": "kstuff-ng-p2k-*.elf",
+      "fallback_url": "https://github.com/EchoStretch/kstuff-ng/releases/latest/download/kstuff-14xx.elf",
+      "cache_path": "Pharaoh2k__kstuff-ng-p2k/kstuff-ng-p2k.elf",
+      "legacy_paths": [
+        "EchoStretch__kstuff-ng/kstuff-14xx.elf",
+        "Fenix46__kstuff-ng-14.xx/kstuff.elf"
+      ]
     },
     "nexhen": {
       "label": "nexHEN",
